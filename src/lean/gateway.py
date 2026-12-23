@@ -235,13 +235,14 @@ def chat_reply(
     protocol: str = "text",
     max_tokens: int | None = None,
     stream_deadline: float = 300.0,
+    extra_tools: list | None = None,
 ) -> ModelReply:
     native = protocol == "native"
     payload: dict = {"model": config.model, "messages": messages, "stream": True}
     if max_tokens is not None:
         payload["max_tokens"] = int(max_tokens)
     if native:
-        payload["tools"] = openai_tool_schemas()
+        payload["tools"] = openai_tool_schemas() + list(extra_tools or [])
         payload["tool_choice"] = "auto"
     body = json.dumps(payload).encode("utf-8")
 
@@ -287,22 +288,23 @@ def make_model_fn(
     sleep: Callable[[float], None] = time.sleep,
     stream_deadline: float = 300.0,
     supervisor=None,
+    extra_tools: list | None = None,
 ) -> ModelFn:
+    def _call(messages: list[dict]) -> ModelReply:
+        return chat_reply(
+            config, messages,
+            timeout=timeout, retries=retries, sleep=sleep,
+            protocol=protocol, max_tokens=max_tokens, stream_deadline=stream_deadline,
+            extra_tools=extra_tools,
+        )
+
     def _model_fn(messages: list[dict]) -> ModelReply:
         try:
-            return chat_reply(
-                config, messages,
-                timeout=timeout, retries=retries, sleep=sleep,
-                protocol=protocol, max_tokens=max_tokens, stream_deadline=stream_deadline,
-            )
+            return _call(messages)
         except GatewayError as exc:
             # Mid-session connection-refused: restart the router once, retry once.
             if supervisor is not None and _is_connection_refused(exc) and supervisor.restart_once():
-                return chat_reply(
-                    config, messages,
-                    timeout=timeout, retries=retries, sleep=sleep,
-                    protocol=protocol, max_tokens=max_tokens, stream_deadline=stream_deadline,
-                )
+                return _call(messages)
             raise
 
     return _model_fn

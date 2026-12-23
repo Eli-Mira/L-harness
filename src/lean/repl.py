@@ -86,7 +86,8 @@ def run_repl(
         probe_cache = ProbeCache(probe_fn=lambda cfg: probe_gateway(cfg, timeout=timeout))
     if model_factory is None:
         model_factory = lambda cfg, proto: make_model_fn(  # noqa: E731
-            cfg, timeout=timeout, protocol=proto, supervisor=supervisor
+            cfg, timeout=timeout, protocol=proto, supervisor=supervisor,
+            extra_tools=list(getattr(ctx, "extra_schemas", []) or []) if ctx is not None else [],
         )
     if models_fn is None:
         models_fn = lambda cfg: list_models(cfg, timeout=timeout)  # noqa: E731
@@ -311,6 +312,11 @@ def run_repl(
             if exit_after_turn:
                 break
     finally:
+        for _mcp_client in (getattr(ctx, "mcp_clients", None) or {}).values():
+            try:
+                _mcp_client.close()
+            except Exception:
+                pass
         if supervisor is not None:
             try:
                 supervisor.stop()

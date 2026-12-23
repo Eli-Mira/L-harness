@@ -779,6 +779,27 @@ _HANDLERS = {
 }
 
 
+def _execute_mcp(name: str, args: dict, ctx: ToolContext) -> ToolResult:
+    """Dispatch an ``mcp__<server>__<tool>`` call through the approval gate."""
+    server_name, sep, tool_name = name[len("mcp__") :].partition("__")
+    if not sep or not server_name or not tool_name:
+        return _error(name, f"malformed MCP tool name {name!r} (expected mcp__<server>__<tool>)")
+    client = (ctx.mcp_clients or {}).get(server_name)
+    if client is None:
+        return _error(name, f"MCP server {server_name!r} is not connected")
+    if not ctx.approved(name, args):
+        return _error(
+            name,
+            "permission denied: MCP tool calls require approval (like bash)",
+        )
+    try:
+        text = client.call_tool(tool_name, args)
+    except Exception as exc:
+        return _error(name, f"MCP tool call failed: {exc}")
+    body, truncated = elide(str(text), ctx.max_output_chars)
+    return ToolResult(name=name, ok=True, output=body, exit_code=0, truncated=truncated)
+
+
 def execute_tool(name: str, args: dict, ctx: ToolContext) -> ToolResult:
     """Dispatch one tool call. Never raises; failures come back as results."""
     if not isinstance(args, dict):
@@ -788,6 +809,11 @@ def execute_tool(name: str, args: dict, ctx: ToolContext) -> ToolResult:
             str(name),
             f"tool {name!r} is not available in this restricted toolset",
         )
+    if name.startswith("mcp__"):
+        try:
+            return _execute_mcp(name, args, ctx)
+        except Exception as exc:  # never raise across the loop boundary
+            return _error(name, f"MCP tool call failed unexpectedly: {exc}")
     handler = _HANDLERS.get(name)
     if handler is None:
         available = ", ".join(sorted(TOOL_SPECS))

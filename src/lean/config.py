@@ -32,7 +32,7 @@ from __future__ import annotations
 import os
 import shlex
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
@@ -79,6 +79,9 @@ class Config:
     router_start_command: str = DEFAULT_ROUTER_START_COMMAND
     router_stop_command: str = DEFAULT_ROUTER_STOP_COMMAND
     router_health_timeout: float = DEFAULT_ROUTER_HEALTH_TIMEOUT
+    mcp_servers: dict = field(default_factory=dict)
+    subagents_model: str | None = None
+    subagents_max_turns: int = 8
 
     def __repr__(self) -> str:
         key = "***" if self.api_key else ""
@@ -220,7 +223,52 @@ def load_config(
         "router_health_timeout", "LEAN_ROUTER_HEALTH_TIMEOUT", "health_timeout", DEFAULT_ROUTER_HEALTH_TIMEOUT
     )
 
+    mcp_servers: dict = {}
+    mcp_table = toml.get("mcp", {})
+    if isinstance(mcp_table, dict):
+        for server_name, raw_server in mcp_table.items():
+            if not isinstance(raw_server, dict):
+                raise ConfigError(f"config.toml [mcp.{server_name}] must be a table")
+            command_value = raw_server.get("command", [])
+            if isinstance(command_value, str):
+                command_parts = shlex.split(command_value)
+            elif isinstance(command_value, list):
+                command_parts = [str(part) for part in command_value]
+            else:
+                raise ConfigError(f"config.toml [mcp.{server_name}] command must be a string or list")
+            args_value = raw_server.get("args", [])
+            allow_value = raw_server.get("env_allow", [])
+            if not isinstance(args_value, list) or not isinstance(allow_value, list):
+                raise ConfigError(f"config.toml [mcp.{server_name}] args/env_allow must be lists")
+            mcp_servers[str(server_name)] = {
+                "command": command_parts,
+                "args": [str(a) for a in args_value],
+                "env_allow": [str(a) for a in allow_value],
+                "timeout": _config_float(
+                    raw_server.get("timeout", 30.0), f"config.toml [mcp.{server_name}] timeout"
+                ),
+            }
+
+    subagents_table = toml.get("subagents", {})
+    if not isinstance(subagents_table, dict):
+        subagents_table = {}
+    sub_model_value = overrides.get("subagents_model") or environ.get("LEAN_SUBAGENT_MODEL") or subagents_table.get("model")
+    sub_turns_raw = (
+        overrides.get("subagents_max_turns")
+        or environ.get("LEAN_SUBAGENT_MAX_TURNS")
+        or subagents_table.get("max_turns", 8)
+    )
+    try:
+        subagents_max_turns = int(sub_turns_raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"LEAN_SUBAGENT_MAX_TURNS must be an integer, got {sub_turns_raw!r}"
+        ) from exc
+
     return Config(
+        mcp_servers=mcp_servers,
+        subagents_model=str(sub_model_value) if sub_model_value else None,
+        subagents_max_turns=subagents_max_turns,
         base_url=base_url,
         api_key=api_key,
         model=model,

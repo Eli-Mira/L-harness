@@ -22,10 +22,11 @@ from .config import load_config, sessions_dir
 from .gateway import GatewayError, ProbeCache, list_models, make_model_fn, probe_gateway
 from .loop import Outcome, run_loop
 from .prompt import BUDGET_TOKENS, build_system_prompt, estimate_tokens, format_prompt_stats
+from .mcp import McpClient, schemas_and_specs
 from .repl import run_repl
 from .router import RouterSupervisor
 from .session import SessionWriter, new_session_id
-from .tools import InteractiveApprover, ToolContext
+from .tools import InteractiveApprover, ToolContext, tool_prompt_lines
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -79,6 +80,44 @@ def _resolve_protocol(config, probe_cache: ProbeCache, timeout: float):
     return resolved, probe_result
 
 
+def _connect_mcp_servers(config) -> tuple[dict, list[str], list[dict]]:
+    """Connect configured MCP servers; failures warn and are skipped."""
+    clients: dict = {}
+    lines: list[str] = []
+    schemas: list[dict] = []
+    for server_name, scfg in (getattr(config, "mcp_servers", None) or {}).items():
+        command = list(scfg.get("command") or []) + list(scfg.get("args") or [])
+        if not command:
+            print(f"lean: MCP server {server_name!r} has no command; skipping", file=sys.stderr)
+            continue
+        client = McpClient(
+            str(server_name),
+            command,
+            env_allow=scfg.get("env_allow") or [],
+            timeout=float(scfg.get("timeout", 30.0)),
+        )
+        try:
+            client.connect()
+            tools = client.list_tools()
+        except Exception as exc:
+            print(f"lean: MCP server {server_name!r} unavailable: {exc}", file=sys.stderr)
+            client.close()
+            continue
+        clients[str(server_name)] = client
+        server_schemas, server_lines = schemas_and_specs(str(server_name), tools)
+        schemas.extend(server_schemas)
+        lines.extend(server_lines)
+    return clients, lines, schemas
+
+
+def _close_mcp_clients(clients: dict) -> None:
+    for client in (clients or {}).values():
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 def _config_overrides(args: argparse.Namespace) -> dict:
     overrides: dict[str, object] = {}
     if args.model is not None:
@@ -123,8 +162,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     workspace = Path.cwd()
+    mcp_clients: dict = {}
+    mcp_schemas: list[dict] = []
+    if getattr(config, "mcp_servers", None) and (args.one_shot or not args.show_prompt_stats):
+        mcp_clients, mcp_lines, mcp_schemas = _connect_mcp_servers(config)
+    tools_text = None
+    if mcp_clients:
+        # Recompute lines from connected clients when available.
+        lines: list[str] = []
+        for server_name, client in mcp_clients.items():
+            _schemas, server_lines = schemas_and_specs(server_name, client.tools)
+            lines.extend(server_lines)
+        tools_text = tool_prompt_lines() + "\n" + "\n".join(lines)
     try:
-        system_prompt = build_system_prompt(workspace)
+        system_prompt = build_system_prompt(workspace, tools_text=tools_text)
     except Exception as exc:
         if args.verbose:
             raise
@@ -145,6 +196,8 @@ def main(argv: list[str] | None = None) -> int:
             approve_all=args.approve_all,
             approver=approver,
             timeout=args.timeout,
+            mcp_clients=mcp_clients,
+            extra_schemas=mcp_schemas,
         )
         supervisor = RouterSupervisor(config)
         previous_signals = supervisor.install_signal_handlers()
@@ -175,6 +228,8 @@ def main(argv: list[str] | None = None) -> int:
         approver=approver,
         timeout=args.timeout,
         backups_dir=session_path.parent / "backups" / session_path.stem,
+        mcp_clients=mcp_clients,
+        extra_schemas=mcp_schemas,
     )
     router_events: list[dict] = []
     supervisor = RouterSupervisor(config, on_event=router_events.append)
@@ -185,7 +240,8 @@ def main(argv: list[str] | None = None) -> int:
     probe_cache = ProbeCache(probe_fn=lambda cfg: probe_gateway(cfg, timeout=args.timeout))
     resolved_protocol, probe_result = _resolve_protocol(config, probe_cache, args.timeout)
     model_fn = make_model_fn(
-        config, timeout=args.timeout, protocol=resolved_protocol, supervisor=supervisor
+        config, timeout=args.timeout, protocol=resolved_protocol, supervisor=supervisor,
+        extra_tools=mcp_schemas,
     )
     messages = [
         {"role": "system", "content": system_prompt},
@@ -244,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
         supervisor.stop()
         for router_event in router_events[router_flushed:]:
             emit(router_event)
+        _close_mcp_clients(mcp_clients)
         writer.close()
 
     if result.outcome is Outcome.COMPACT:
