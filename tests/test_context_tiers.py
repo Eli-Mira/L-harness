@@ -94,7 +94,7 @@ class TestTrim(unittest.TestCase):
         self.assertEqual(result.messages[1], GOAL)
         self.assertEqual(result.messages[-1], msgs[-1])  # latest preserved
         text = joined(result.messages)
-        self.assertNotIn("step5 output", text)  # middle dropped
+        self.assertNotIn("step0 output", text)  # oldest middle turns dropped first
         self.assertIn("step29 output", text)  # recent kept
 
     def test_trim_never_splits_tool_pairs(self):

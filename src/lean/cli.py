@@ -44,6 +44,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session-file", default=None, help="JSONL session path for --one-shot")
     parser.add_argument("--max-turns", type=int, default=10)
     parser.add_argument("--timeout", type=float, default=120.0, help="gateway/tool timeout seconds")
+    parser.add_argument("--compact", action="store_true",
+                        help="force a context compaction pass before the first model call")
     parser.add_argument("--list-models", action="store_true",
                         help="list gateway model aliases (authenticated /models) and exit")
     parser.add_argument("--verbose", action="store_true", help="show tracebacks on error")
@@ -186,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
             ctx,
             max_turns=args.max_turns,
             window=config.window,
+            compact_first=args.compact,
             on_event=emit,
         )
     except GatewayError as exc:
@@ -196,7 +199,11 @@ def main(argv: list[str] | None = None) -> int:
         writer.close()
 
     if result.outcome is Outcome.COMPACT:
-        print("lean: context limit reached; compaction arrives in M4", file=sys.stderr)
+        print(
+            "lean: context limit reached even after compaction "
+            "(prune/trim/summarize); history still exceeds the model window",
+            file=sys.stderr,
+        )
         return 1
     if result.error is not None:
         print(f"lean: stopped: {result.error}", file=sys.stderr)
