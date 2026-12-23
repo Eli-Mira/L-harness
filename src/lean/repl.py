@@ -23,7 +23,7 @@ from .gateway import GatewayError, ProbeCache, list_models, make_model_fn, probe
 from .loop import Outcome, run_loop
 from .prompt import build_system_prompt
 from .session import SessionWriter, find_session_file, load_session, messages_from_events, new_session_id
-from .tools import InteractiveApprover, ToolContext
+from .tools import InteractiveApprover, ToolContext, render_todos
 
 HELP_TEXT = """\
 Commands:
@@ -35,6 +35,7 @@ Commands:
   /resume [id]           resume a session by id/prefix (default: most recent)
   /fork [name]           copy the current session to a new id and continue there
   /undo-last-edit        restore the most recent backup for this session
+  /todos                 show the model's todo list
   /exit                  quit (Ctrl-D also quits; Ctrl-C cancels the current turn)
 Any other line is a task for the model. End a line with \\ to continue it."""
 
@@ -244,6 +245,9 @@ def run_repl(
                     set_backups_dir()
                     emit({"type": "session.fork", "from": old_id})
                     out(f"forked to {session_path.stem}")
+                elif command == "todos":
+                    todos = getattr(ctx, "todos", [])
+                    out(render_todos(todos) if todos else "no todos")
                 elif command == "undo-last-edit":
                     backups = ctx.backups_dir
                     candidates = (

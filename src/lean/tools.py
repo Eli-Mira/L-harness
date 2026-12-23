@@ -87,6 +87,11 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         '- grep: args {"pattern": str, "path": optional file/dir, "regex": optional bool}. '
         "Substring (or regex) search as path:line:text, capped at 100 hits.",
     ),
+    "todo": ToolSpec(
+        "todo",
+        '- todo: args {"todos": [{"text": str, "status": '
+        '"pending|in_progress|done"}]}. Replaces whole list (max 20 items, 200 chars each).',
+    ),
 }
 
 
@@ -113,6 +118,7 @@ _TOOL_PARAMETERS: dict[str, tuple[list[str], dict]] = {
         ["pattern"],
         {"pattern": {"type": "string"}, "path": {"type": "string"}, "regex": {"type": "boolean"}},
     ),
+    "todo": (["todos"], {"todos": {"type": "array", "items": {"type": "object"}}}),
 }
 
 
@@ -149,6 +155,10 @@ class ToolContext:
     backups_dir: Path | None = None
     # resolved path -> (mtime_ns, size) captured at read/write/edit time
     read_files: dict[Path, tuple[int, int]] = field(default_factory=dict)
+    todos: list[dict] = field(default_factory=list)
+    allowed_tools: frozenset[str] | None = None  # None = all; subagents restrict this
+    mcp_clients: dict = field(default_factory=dict)
+    extra_schemas: list[dict] = field(default_factory=list)
 
     def approved(self, name: str, args: dict) -> bool:
         if self.approve_all:
@@ -173,6 +183,7 @@ class ToolResult:
     truncated: bool = False
     error: str | None = None
     backup: str | None = None
+    todos: list[dict] | None = None
 
     def to_event(self) -> dict:
         return {
@@ -184,12 +195,29 @@ class ToolResult:
             "truncated": self.truncated,
             "error": self.error,
             "backup": self.backup,
+            "todos": self.todos,
         }
 
     def observation_text(self) -> str:
         return format_tool_observation(
             self.name, self.ok, self.exit_code, self.output, self.truncated, self.error
         )
+
+
+TODO_MAX_ITEMS = 20
+TODO_MAX_TEXT_CHARS = 200
+TODO_STATUSES = ("pending", "in_progress", "done")
+_TODO_MARKS = {"done": "[x]", "in_progress": "[~]", "pending": "[ ]"}
+
+
+def render_todos(todos: list[dict]) -> str:
+    """Compact one-line-per-item rendering shared by the tool and the REPL."""
+    if not todos:
+        return "(no todos)"
+    return "\n".join(
+        f"{_TODO_MARKS.get(str(item.get('status', 'pending')), '[ ]')} {item.get('text', '')}"
+        for item in todos
+    )
 
 
 def format_tool_observation(name, ok, exit_code, output, truncated=False, error=None) -> str:
@@ -707,6 +735,39 @@ def _bash(args: dict, ctx: ToolContext) -> ToolResult:
     )
 
 
+def _todo(args: dict, ctx: ToolContext) -> ToolResult:
+    """Replace the whole todo list (bounded); state lives on the context
+    and is recorded on the tool_result session event."""
+    raw = args.get("todos")
+    if raw is None:
+        return _error("todo", "todo requires a 'todos' list argument")
+    if not isinstance(raw, list):
+        return _error("todo", "todos must be a list")
+    if len(raw) > TODO_MAX_ITEMS:
+        return _error("todo", f"too many todos: {len(raw)} (max {TODO_MAX_ITEMS})")
+    normalized: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return _error("todo", "each todo must be an object with text/status")
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return _error("todo", "each todo requires a non-empty string 'text'")
+        if len(text) > TODO_MAX_TEXT_CHARS:
+            return _error("todo", f"todo text exceeds {TODO_MAX_TEXT_CHARS} char cap")
+        status = item.get("status", "pending")
+        if status not in TODO_STATUSES:
+            return _error(
+                "todo",
+                f"invalid todo status {status!r} (pending|in_progress|done)",
+            )
+        normalized.append({"text": text, "status": status})
+    ctx.todos = normalized
+    return ToolResult(
+        name="todo", ok=True, output=render_todos(normalized), exit_code=0,
+        todos=[dict(item) for item in normalized],
+    )
+
+
 _HANDLERS = {
     "read": _read,
     "write": _write,
@@ -714,6 +775,7 @@ _HANDLERS = {
     "bash": _bash,
     "glob": _glob,
     "grep": _grep,
+    "todo": _todo,
 }
 
 
@@ -721,6 +783,11 @@ def execute_tool(name: str, args: dict, ctx: ToolContext) -> ToolResult:
     """Dispatch one tool call. Never raises; failures come back as results."""
     if not isinstance(args, dict):
         return _error(str(name), "tool args must be a JSON object")
+    if ctx.allowed_tools is not None and name not in ctx.allowed_tools:
+        return _error(
+            str(name),
+            f"tool {name!r} is not available in this restricted toolset",
+        )
     handler = _HANDLERS.get(name)
     if handler is None:
         available = ", ".join(sorted(TOOL_SPECS))
