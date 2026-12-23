@@ -37,8 +37,9 @@ class TestRunLoop(unittest.TestCase):
         result = run_loop(self.messages, model, self.ctx)
         self.assertEqual(result.outcome, Outcome.STOP)
         self.assertIsNone(result.error)
-        self.assertEqual([e["type"] for e in result.events], ["assistant", "tool_result", "assistant"])
-        self.assertIn("hi", result.events[1]["output"])
+        self.assertEqual([e["type"] for e in result.events], ["assistant", "tool_start", "tool_result", "assistant"])
+        tool_result = next(e for e in result.events if e["type"] == "tool_result")
+        self.assertIn("hi", tool_result["output"])
         observations = [m["content"] for m in result.messages if m["role"] == "user"]
         self.assertTrue(any("hi" in content for content in observations))
 

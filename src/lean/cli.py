@@ -52,6 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--list-models", action="store_true",
                         help="list gateway model aliases (authenticated /models) and exit")
     parser.add_argument("--verbose", action="store_true", help="show tracebacks on error")
+    parser.add_argument("--no-color", action="store_true", help="disable color and live rendering")
     return parser
 
 
@@ -210,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
                 supervisor=supervisor,
                 max_turns=args.max_turns,
                 timeout=args.timeout,
+                color=False if args.no_color else None,
             )
         finally:
             supervisor.restore_signal_handlers(previous_signals)

@@ -14,6 +14,7 @@ turn. Other gateway errors propagate to the driver (the CLI surfaces them).
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -172,6 +173,31 @@ def _execute_call(
     return execute_tool(name, args, ctx)  # permission gate lives in tools
 
 
+def _short_args(args: dict) -> dict:
+    """Bound argument strings so a session event never stores a whole file."""
+    out: dict = {}
+    for key, value in args.items():
+        if isinstance(value, str) and len(value) > 120:
+            out[key] = value[:117] + "..."
+        else:
+            out[key] = value
+    return out
+
+
+def _run_call(
+    name: str,
+    args: dict,
+    ctx: ToolContext,
+    task_runner: Callable[[dict], ToolResult] | None,
+) -> tuple[list[dict], ToolResult]:
+    """Execute one call and return (tool_start + timed tool_result events, result)."""
+    started = time.monotonic()
+    result = _execute_call(name, args, ctx, task_runner)
+    event = result.to_event()
+    event["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+    return [{"type": "tool_start", "name": name, "args": _short_args(args)}, event], result
+
+
 def run_turn(
     messages: list[dict],
     model_fn: ModelFn,
@@ -265,8 +291,8 @@ def run_turn(
         events = repair_events + [_assistant_event(reply.text, None, reply.tool_calls)]
         added = [native_msg]
         for call in reply.tool_calls:
-            result = _execute_call(call.name, call.args, ctx, task_runner)
-            events.append(result.to_event())
+            call_events, result = _run_call(call.name, call.args, ctx, task_runner)
+            events.extend(call_events)
             added.append({"role": "user", "content": result.observation_text()})
         return finish(TurnResult(Outcome.CONTINUE, events, added))
 
@@ -294,11 +320,11 @@ def run_turn(
             error=message,
         ))
 
-    result = _execute_call(parsed.name, parsed.args, ctx, task_runner)
+    call_events, result = _run_call(parsed.name, parsed.args, ctx, task_runner)
     observation = {"role": "user", "content": result.observation_text()}
     return finish(TurnResult(
         Outcome.CONTINUE,
-        repair_events + [_assistant_event(reply.text, parsed), result.to_event()],
+        repair_events + [_assistant_event(reply.text, parsed), *call_events],
         [assistant_msg, observation],
     ))
 

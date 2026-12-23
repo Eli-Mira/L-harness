@@ -13,6 +13,7 @@ is testable without a TTY (see tests/test_repl.py).
 from __future__ import annotations
 
 import shutil
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -22,7 +23,9 @@ from .context import compact_event, compact_history, estimate_messages_tokens
 from .gateway import GatewayError, ProbeCache, list_models, make_model_fn, probe_gateway
 from .loop import Outcome, run_loop
 from .prompt import build_system_prompt
+from .render import LiveRenderer
 from .session import SessionWriter, find_session_file, load_session, messages_from_events, new_session_id
+from .terminal import color_enabled
 from .tools import InteractiveApprover, ToolContext, render_todos
 
 HELP_TEXT = """\
@@ -74,10 +77,24 @@ def run_repl(
     models_fn: Callable[[Config], list[str]] | None = None,
     max_turns: int = 40,
     timeout: float = 120.0,
+    renderer=None,
+    color: bool | None = None,
 ) -> int:
     read_line = input if input_fn is None else input_fn
     out = output_fn
     workspace = Path(workspace)
+    if renderer is None:
+        enabled = color if color is not None else color_enabled()
+        if enabled:
+            renderer = LiveRenderer(sys.stdout, sys.stderr, color=True)
+
+    def _on_delta(kind: str, text: str) -> None:
+        if renderer is None:
+            return
+        if kind == "reasoning":
+            renderer.reasoning(text)
+        else:
+            renderer.text_delta(text)
     sessions_dir = Path(sessions_dir_path) if sessions_dir_path is not None else default_sessions_dir()
     hist_path = Path(history_path) if history_path is not None else data_dir() / "history"
     readline_mod = _setup_readline(hist_path)
@@ -88,6 +105,7 @@ def run_repl(
         model_factory = lambda cfg, proto: make_model_fn(  # noqa: E731
             cfg, timeout=timeout, protocol=proto, supervisor=supervisor,
             extra_tools=list(getattr(ctx, "extra_schemas", []) or []) if ctx is not None else [],
+            on_delta=_on_delta,
         )
     if models_fn is None:
         models_fn = lambda cfg: list_models(cfg, timeout=timeout)  # noqa: E731
@@ -136,6 +154,17 @@ def run_repl(
 
     def emit(event: dict) -> None:
         writer.append(event)
+        if renderer is None:
+            return
+        kind = event.get("type")
+        if kind == "tool_start":
+            renderer.tool_start(str(event.get("name", "tool")), event.get("args") or {})
+        elif kind == "tool_result":
+            renderer.tool_end(event)
+        elif kind == "error":
+            renderer.error(str(event.get("error", "")))
+        elif kind == "compact":
+            renderer.notice("context compacted")
 
     def emit_probe() -> None:
         if probe_result is not None:
@@ -301,14 +330,18 @@ def run_repl(
             elif result.error:
                 out(f"stopped: {result.error}")
             else:
+                final_text = ""
                 for message in reversed(messages):
                     if message.get("role") == "assistant":
                         text = str(message.get("content", "")).strip()
                         if "```tool" in text:
                             text = text.split("```tool", 1)[0].strip()
-                        if text:
-                            out(text)
+                        final_text = text
                         break
+                if renderer is not None:
+                    renderer.final(final_text)
+                elif final_text:
+                    out(final_text)
             if exit_after_turn:
                 break
     finally:

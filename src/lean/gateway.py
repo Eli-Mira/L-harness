@@ -149,13 +149,20 @@ def list_models(
 
 
 def _parse_sse(
-    response, *, deadline_seconds: float = 300.0, clock=time.monotonic
+    response,
+    *,
+    deadline_seconds: float = 300.0,
+    clock=time.monotonic,
+    on_delta: Callable[[str, str], None] | None = None,
 ) -> tuple[ModelReply, NativeAccumulator]:
     """Parse an SSE stream; returns (reply, accumulator) for probe metadata.
 
     ``deadline_seconds`` is an overall budget (urllib timeouts are per-read,
     so a trickling stream could otherwise hang forever); exceeding it aborts
     with a clear GatewayError.
+
+    ``on_delta(kind, text)`` receives live ``text``/``reasoning`` deltas for
+    UI rendering; the assembled reply is unaffected.
     """
     accumulator = NativeAccumulator()
     started = clock()
@@ -179,6 +186,15 @@ def _parse_sse(
         except (json.JSONDecodeError, ValueError):
             continue  # tolerate keep-alive / malformed chunks
         for choice in chunk.get("choices", []) or []:
+            if on_delta is not None and isinstance(choice, dict):
+                delta = choice.get("delta") or {}
+                if isinstance(delta, dict):
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    if isinstance(reasoning, str) and reasoning:
+                        on_delta("reasoning", reasoning)
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        on_delta("text", content)
             accumulator.feed_choice(choice)
     try:
         text, calls, finish = accumulator.finish()
@@ -236,6 +252,7 @@ def chat_reply(
     max_tokens: int | None = None,
     stream_deadline: float = 300.0,
     extra_tools: list | None = None,
+    on_delta: Callable[[str, str], None] | None = None,
 ) -> ModelReply:
     native = protocol == "native"
     payload: dict = {"model": config.model, "messages": messages, "stream": True}
@@ -263,7 +280,9 @@ def chat_reply(
         except Exception:
             content_type = ""
         if "text/event-stream" in content_type:
-            reply, _accumulator = _parse_sse(response, deadline_seconds=stream_deadline)
+            reply, _accumulator = _parse_sse(
+                response, deadline_seconds=stream_deadline, on_delta=on_delta
+            )
             if native:
                 return reply
             # Text mode: ignore any tool_calls the model emitted unprompted.
@@ -289,13 +308,14 @@ def make_model_fn(
     stream_deadline: float = 300.0,
     supervisor=None,
     extra_tools: list | None = None,
+    on_delta: Callable[[str, str], None] | None = None,
 ) -> ModelFn:
     def _call(messages: list[dict]) -> ModelReply:
         return chat_reply(
             config, messages,
             timeout=timeout, retries=retries, sleep=sleep,
             protocol=protocol, max_tokens=max_tokens, stream_deadline=stream_deadline,
-            extra_tools=extra_tools,
+            extra_tools=extra_tools, on_delta=on_delta,
         )
 
     def _model_fn(messages: list[dict]) -> ModelReply:
