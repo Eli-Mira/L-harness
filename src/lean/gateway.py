@@ -270,6 +270,13 @@ def chat_reply(
         return _parse_json_body(response, native=native)
 
 
+def _is_connection_refused(exc: GatewayError) -> bool:
+    if exc.status != 0:
+        return False
+    text = str(exc)
+    return "Connection refused" in text or "Connection reset" in text or "Errno 111" in text
+
+
 def make_model_fn(
     config: Config,
     *,
@@ -279,13 +286,24 @@ def make_model_fn(
     retries: int = 2,
     sleep: Callable[[float], None] = time.sleep,
     stream_deadline: float = 300.0,
+    supervisor=None,
 ) -> ModelFn:
     def _model_fn(messages: list[dict]) -> ModelReply:
-        return chat_reply(
-            config, messages,
-            timeout=timeout, retries=retries, sleep=sleep,
-            protocol=protocol, max_tokens=max_tokens, stream_deadline=stream_deadline,
-        )
+        try:
+            return chat_reply(
+                config, messages,
+                timeout=timeout, retries=retries, sleep=sleep,
+                protocol=protocol, max_tokens=max_tokens, stream_deadline=stream_deadline,
+            )
+        except GatewayError as exc:
+            # Mid-session connection-refused: restart the router once, retry once.
+            if supervisor is not None and _is_connection_refused(exc) and supervisor.restart_once():
+                return chat_reply(
+                    config, messages,
+                    timeout=timeout, retries=retries, sleep=sleep,
+                    protocol=protocol, max_tokens=max_tokens, stream_deadline=stream_deadline,
+                )
+            raise
 
     return _model_fn
 

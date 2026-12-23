@@ -4,7 +4,10 @@ Precedence (first hit wins): CLI overrides > environment > config.toml > default
 
 - Env vars: ``LEAN_BASE_URL``, ``LEAN_API_KEY``, ``LEAN_MODEL``,
   ``LEAN_PROTOCOL`` (``auto``/``text``/``native``), ``LEAN_WINDOW``,
-  ``LEAN_KEY_FILE`` and ``LEAN_GATEWAY_KEY`` (both: path to a key file).
+  ``LEAN_KEY_FILE`` and ``LEAN_GATEWAY_KEY`` (both: path to a key file),
+  ``LEAN_ROUTER_AUTO_START``, ``LEAN_ROUTER_STOP_ON_EXIT``,
+  ``LEAN_ROUTER_START_COMMAND``, ``LEAN_ROUTER_STOP_COMMAND``,
+  ``LEAN_ROUTER_HEALTH_TIMEOUT``.
 - Config file: ``$XDG_CONFIG_HOME/lean/config.toml`` (or ``~/.config/lean/``),
   parsed with stdlib ``tomllib``. Shape::
 
@@ -27,6 +30,7 @@ Precedence (first hit wins): CLI overrides > environment > config.toml > default
 from __future__ import annotations
 
 import os
+import shlex
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,6 +62,11 @@ def sessions_dir() -> Path:
     return data_dir() / "sessions"
 
 
+DEFAULT_ROUTER_START_COMMAND = "uncensored-router start"
+DEFAULT_ROUTER_STOP_COMMAND = "uncensored-router stop"
+DEFAULT_ROUTER_HEALTH_TIMEOUT = 30.0
+
+
 @dataclass
 class Config:
     base_url: str = DEFAULT_BASE_URL
@@ -65,6 +74,11 @@ class Config:
     model: str = DEFAULT_MODEL
     protocol: str = DEFAULT_PROTOCOL
     window: int = DEFAULT_WINDOW
+    router_auto_start: bool = True
+    router_stop_on_exit: bool = True
+    router_start_command: str = DEFAULT_ROUTER_START_COMMAND
+    router_stop_command: str = DEFAULT_ROUTER_STOP_COMMAND
+    router_health_timeout: float = DEFAULT_ROUTER_HEALTH_TIMEOUT
 
     def __repr__(self) -> str:
         key = "***" if self.api_key else ""
@@ -83,6 +97,33 @@ def _load_toml(path: Path) -> dict:
         return tomllib.loads(raw.decode("utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ConfigError(f"invalid config.toml at {path}: {exc}") from exc
+
+
+def _config_bool(value: object, source: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+    raise ConfigError(f"{source} must be a boolean (true/false), got {value!r}")
+
+
+def _config_float(value: object, source: str) -> float:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{source} must be a number, got {value!r}") from exc
+
+
+def _config_command(value: object, source: str) -> str:
+    if isinstance(value, list):
+        return shlex.join(str(part) for part in value)
+    if isinstance(value, str):
+        return value
+    raise ConfigError(f"{source} must be a string or list of strings, got {value!r}")
 
 
 def _read_key_file(path: Path) -> str:
@@ -153,4 +194,41 @@ def load_config(
     if not api_key and gateway.get("api_key"):
         api_key = str(gateway["api_key"])
 
-    return Config(base_url=base_url, api_key=api_key, model=model, protocol=protocol, window=window)
+    router_table = toml.get("router", {})
+    if not isinstance(router_table, dict):
+        router_table = {}
+
+    def pick_router(field: str, env_name: str, toml_key: str, default: object):
+        if overrides.get(field) is not None:
+            return overrides[field], field
+        env_value = environ.get(env_name)
+        if env_value:
+            return env_value, env_name
+        if toml_key in router_table:
+            return router_table[toml_key], f"config.toml [router] {toml_key}"
+        return default, field
+
+    auto_raw, auto_src = pick_router("router_auto_start", "LEAN_ROUTER_AUTO_START", "auto_start", True)
+    stop_raw, stop_src = pick_router("router_stop_on_exit", "LEAN_ROUTER_STOP_ON_EXIT", "stop_on_exit", True)
+    start_raw, start_src = pick_router(
+        "router_start_command", "LEAN_ROUTER_START_COMMAND", "start_command", DEFAULT_ROUTER_START_COMMAND
+    )
+    stop_cmd_raw, stop_cmd_src = pick_router(
+        "router_stop_command", "LEAN_ROUTER_STOP_COMMAND", "stop_command", DEFAULT_ROUTER_STOP_COMMAND
+    )
+    health_raw, health_src = pick_router(
+        "router_health_timeout", "LEAN_ROUTER_HEALTH_TIMEOUT", "health_timeout", DEFAULT_ROUTER_HEALTH_TIMEOUT
+    )
+
+    return Config(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        protocol=protocol,
+        window=window,
+        router_auto_start=_config_bool(auto_raw, auto_src),
+        router_stop_on_exit=_config_bool(stop_raw, stop_src),
+        router_start_command=_config_command(start_raw, start_src),
+        router_stop_command=_config_command(stop_cmd_raw, stop_cmd_src),
+        router_health_timeout=_config_float(health_raw, health_src),
+    )

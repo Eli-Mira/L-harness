@@ -23,6 +23,7 @@ from .gateway import GatewayError, ProbeCache, list_models, make_model_fn, probe
 from .loop import Outcome, run_loop
 from .prompt import BUDGET_TOKENS, build_system_prompt, estimate_tokens, format_prompt_stats
 from .repl import run_repl
+from .router import RouterSupervisor
 from .session import SessionWriter, new_session_id
 from .tools import InteractiveApprover, ToolContext
 
@@ -104,11 +105,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.list_models:
+        supervisor = RouterSupervisor(
+            config, on_event=lambda e: print(f"lean: router {e}", file=sys.stderr)
+        )
+        previous_signals = supervisor.install_signal_handlers()
         try:
+            supervisor.ensure_running()
             models = list_models(config, timeout=args.timeout)
         except GatewayError as exc:
             print(f"lean: {exc}", file=sys.stderr)
             return 1
+        finally:
+            supervisor.restore_signal_handlers(previous_signals)
+            supervisor.stop()
         for alias in models:
             print(alias)
         return 0
@@ -137,14 +146,20 @@ def main(argv: list[str] | None = None) -> int:
             approver=approver,
             timeout=args.timeout,
         )
-        return run_repl(
-            config=config,
-            workspace=workspace,
-            system_prompt=system_prompt,
-            ctx=ctx,
-            max_turns=args.max_turns,
-            timeout=args.timeout,
-        )
+        supervisor = RouterSupervisor(config)
+        previous_signals = supervisor.install_signal_handlers()
+        try:
+            return run_repl(
+                config=config,
+                workspace=workspace,
+                system_prompt=system_prompt,
+                ctx=ctx,
+                supervisor=supervisor,
+                max_turns=args.max_turns,
+                timeout=args.timeout,
+            )
+        finally:
+            supervisor.restore_signal_handlers(previous_signals)
 
     session_path = (
         Path(args.session_file)
@@ -161,17 +176,24 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         backups_dir=session_path.parent / "backups" / session_path.stem,
     )
+    router_events: list[dict] = []
+    supervisor = RouterSupervisor(config, on_event=router_events.append)
+    previous_signals = supervisor.install_signal_handlers()
+    supervisor.ensure_running()
     # Protocol resolution: --protocol/config forces text|native; auto probes
     # the alias once (cached per alias) and native wins only if it passes.
     probe_cache = ProbeCache(probe_fn=lambda cfg: probe_gateway(cfg, timeout=args.timeout))
     resolved_protocol, probe_result = _resolve_protocol(config, probe_cache, args.timeout)
-    model_fn = make_model_fn(config, timeout=args.timeout, protocol=resolved_protocol)
+    model_fn = make_model_fn(
+        config, timeout=args.timeout, protocol=resolved_protocol, supervisor=supervisor
+    )
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": args.one_shot},
     ]
 
     writer = SessionWriter(session_path)
+    router_flushed = 0
 
     def emit(event: dict) -> None:
         writer.append(event)
@@ -188,6 +210,9 @@ def main(argv: list[str] | None = None) -> int:
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
         )
+        for router_event in router_events:
+            emit(router_event)
+        router_flushed = len(router_events)
         emit({"type": "user", "text": args.one_shot})
         if probe_result is not None:
             emit(
@@ -215,6 +240,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"lean: {exc}", file=sys.stderr)
         return 1
     finally:
+        supervisor.restore_signal_handlers(previous_signals)
+        supervisor.stop()
+        for router_event in router_events[router_flushed:]:
+            emit(router_event)
         writer.close()
 
     if result.outcome is Outcome.COMPACT:

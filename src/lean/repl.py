@@ -69,6 +69,7 @@ def run_repl(
     sessions_dir_path: Path | None = None,
     history_path: Path | None = None,
     probe_cache: ProbeCache | None = None,
+    supervisor=None,
     model_factory: Callable[[Config, str], object] | None = None,
     models_fn: Callable[[Config], list[str]] | None = None,
     max_turns: int = 40,
@@ -84,7 +85,9 @@ def run_repl(
     if probe_cache is None:
         probe_cache = ProbeCache(probe_fn=lambda cfg: probe_gateway(cfg, timeout=timeout))
     if model_factory is None:
-        model_factory = lambda cfg, proto: make_model_fn(cfg, timeout=timeout, protocol=proto)  # noqa: E731
+        model_factory = lambda cfg, proto: make_model_fn(  # noqa: E731
+            cfg, timeout=timeout, protocol=proto, supervisor=supervisor
+        )
     if models_fn is None:
         models_fn = lambda cfg: list_models(cfg, timeout=timeout)  # noqa: E731
 
@@ -105,9 +108,6 @@ def run_repl(
             resolved = "text"
         return resolved
 
-    resolve_protocol()
-    model_fn = model_factory(config, resolved)
-
     if ctx is None:
         ctx = ToolContext(
             workspace=workspace,
@@ -120,6 +120,15 @@ def run_repl(
 
     session_path = sessions_dir / f"{new_session_id('')}.jsonl"
     writer = SessionWriter(session_path)
+
+    def _early_emit(event: dict) -> None:
+        writer.append(event)
+
+    if supervisor is not None:
+        supervisor.on_event = _early_emit
+        supervisor.ensure_running()
+    resolve_protocol()
+    model_fn = model_factory(config, resolved)
 
     def set_backups_dir() -> None:
         ctx.backups_dir = session_path.parent / "backups" / session_path.stem
@@ -302,6 +311,11 @@ def run_repl(
             if exit_after_turn:
                 break
     finally:
+        if supervisor is not None:
+            try:
+                supervisor.stop()
+            except Exception:
+                pass
         try:
             writer.close()
         except Exception:
