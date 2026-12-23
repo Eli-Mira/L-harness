@@ -42,16 +42,15 @@ class TestPromptBudget(unittest.TestCase):
         self.assertIn("total", out.lower())
         self.assertIn(str(BUDGET_TOKENS), out)
 
-    def test_tools_section_lists_six_m2_tools(self):
+    def test_tools_section_lists_m6_tools(self):
         tools_text = build_system_prompt(self.cwd)
         # Find the Tools section body from the rendered prompt.
         start = tools_text.index("## Tools")
         end = tools_text.index("## ", start + 5)
         section = tools_text[start:end]
-        for present in ("bash", "read", "write", "edit", "glob", "grep"):
+        for present in ("bash", "read", "write", "edit", "glob", "grep", "todo"):
             self.assertIn(f"- {present}:", section)
-        for absent in ("todo", "mcp"):
-            self.assertNotIn(absent, section.lower())
+        self.assertNotIn("mcp", section.lower())
 
     def test_project_instructions_included_and_capped(self):
         (self.cwd / "AGENTS.md").write_text("Be terse.\n" + ("x" * 6000), encoding="utf-8")
