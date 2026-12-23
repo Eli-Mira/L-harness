@@ -9,7 +9,11 @@ Safety model:
   on a formatted string) — and only after the approval policy passes:
   explicit ``approve_all``, or an injected approver callback (see
   ``InteractiveApprover`` for the E/D/A console UX), else denied. Every run
-  is a fresh subshell, with a timeout and head+tail output elision.
+  is a fresh subshell, with a timeout and head+tail output elision. The
+  subprocess environment is filtered (``filtered_env``): an allowlist of
+  basics plus non-secret ``LEAN_*`` variables — anything matching
+  KEY/TOKEN/SECRET/PASSWORD/CREDENTIAL is dropped, so harness-held API
+  keys are never readable by model-issued commands.
 - ``write`` refuses to overwrite an existing file unless it was read this
   session (and unchanged since) or ``approve_all`` is set.
 - ``edit`` requires read-before-edit plus an unchanged mtime/size, and a
@@ -254,6 +258,33 @@ class InteractiveApprover:
                 self._always = True
                 return True
             self._output("Please answer E, D or A.")
+
+
+_ENV_DENY_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+_ENV_ALLOW = {
+    "PATH", "HOME", "LANG", "LANGUAGE", "TERM", "PWD", "SHELL", "USER",
+    "LOGNAME", "TMPDIR", "TZ", "SYSTEMROOT", "WINDIR",
+}
+
+
+def filtered_env(environ: dict | None = None) -> dict:
+    """Environment for bash subprocesses: allowlist basics + safe LEAN_*.
+
+    Denylist wins first: any variable whose name contains KEY, TOKEN,
+    SECRET, PASSWORD or CREDENTIAL (case-insensitive) is dropped — this
+    includes LEAN_API_KEY — and anything not allowlisted (or LEAN_*) is
+    dropped too. Model-issued commands therefore cannot read credentials
+    the harness process holds.
+    """
+    source = os.environ if environ is None else environ
+    out: dict[str, str] = {}
+    for key, value in source.items():
+        upper = key.upper()
+        if any(marker in upper for marker in _ENV_DENY_MARKERS):
+            continue
+        if key in _ENV_ALLOW or upper in _ENV_ALLOW or key.startswith("LEAN_"):
+            out[key] = value
+    return out
 
 
 def _error(name: str, message: str) -> ToolResult:
@@ -592,7 +623,7 @@ def _bash(args: dict, ctx: ToolContext) -> ToolResult:
     if timeout <= 0:
         return _error("bash", "'timeout' must be positive")
     timeout = min(timeout, MAX_TIMEOUT)
-    env = {**os.environ, "PAGER": "cat", "GIT_PAGER": "cat", "TERM": "dumb"}
+    env = {**filtered_env(), "PAGER": "cat", "GIT_PAGER": "cat", "TERM": "dumb"}
     try:
         # The single documented place model text reaches a shell: one explicit
         # bash -c invocation, permission-gated above, fresh subshell, timed out.

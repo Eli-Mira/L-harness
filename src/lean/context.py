@@ -370,11 +370,13 @@ def compact_history(
     Summarize wins above 90% (or when forced, e.g. after a gateway
     context-length error); trim covers the 80-90% band and is also the
     fallback when summarizing fails or is unavailable.
+
+    Assumes ``messages`` was already repaired once by the caller
+    (``run_loop``); this function does not re-run ``repair_history``.
     """
-    repaired, repair_notes = repair_history(messages)
-    notes: list[str] = list(repair_notes)
-    tokens_before = estimate_messages_tokens(repaired)
-    current = repaired
+    notes: list[str] = []
+    tokens_before = estimate_messages_tokens(messages)
+    current = messages
 
     pruned, prune_notes = prune_history(current)
     if prune_notes:

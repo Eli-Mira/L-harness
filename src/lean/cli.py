@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ask", action="store_true",
                         help="ask interactively before shell commands (E/D/A); prompts go to stderr")
     parser.add_argument("--session-file", default=None, help="JSONL session path for --one-shot")
-    parser.add_argument("--max-turns", type=int, default=10)
+    parser.add_argument("--max-turns", type=int, default=40)
     parser.add_argument("--timeout", type=float, default=120.0, help="gateway/tool timeout seconds")
     parser.add_argument("--compact", action="store_true",
                         help="force a context compaction pass before the first model call")

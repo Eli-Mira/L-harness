@@ -155,8 +155,10 @@ def run_turn(
     doom_limit: int = DEFAULT_DOOM_LIMIT,
     force_compact: bool = False,
 ) -> TurnResult:
-    messages, repairs = repair_history(messages)
-    repair_events: list[dict] = [{"type": "repair", "repairs": repairs}] if repairs else []
+    # History was repaired once by run_loop before this turn (adopted there);
+    # run_turn does not re-repair. This list now carries prefix events
+    # (repair is done by the caller; compaction events append below).
+    repair_events: list[dict] = []
 
     compaction = compact_history(
         messages, window=window, summarize_fn=model_fn, force=force_compact

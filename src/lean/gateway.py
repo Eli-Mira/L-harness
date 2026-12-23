@@ -148,10 +148,22 @@ def list_models(
     return [str(item.get("id")) for item in payload.get("data", []) if isinstance(item, dict) and item.get("id")]
 
 
-def _parse_sse(response) -> tuple[ModelReply, NativeAccumulator]:
-    """Parse an SSE stream; returns (reply, accumulator) for probe metadata."""
+def _parse_sse(
+    response, *, deadline_seconds: float = 300.0, clock=time.monotonic
+) -> tuple[ModelReply, NativeAccumulator]:
+    """Parse an SSE stream; returns (reply, accumulator) for probe metadata.
+
+    ``deadline_seconds`` is an overall budget (urllib timeouts are per-read,
+    so a trickling stream could otherwise hang forever); exceeding it aborts
+    with a clear GatewayError.
+    """
     accumulator = NativeAccumulator()
+    started = clock()
     for raw_line in response:
+        if clock() - started > deadline_seconds:
+            raise GatewayError(
+                0, f"gateway stream exceeded {deadline_seconds:g}s overall deadline (aborted)"
+            )
         line = (
             raw_line.decode("utf-8", errors="replace").strip()
             if isinstance(raw_line, bytes)
@@ -222,6 +234,7 @@ def chat_reply(
     backoff_base: float = 0.5,
     protocol: str = "text",
     max_tokens: int | None = None,
+    stream_deadline: float = 300.0,
 ) -> ModelReply:
     native = protocol == "native"
     payload: dict = {"model": config.model, "messages": messages, "stream": True}
@@ -249,7 +262,7 @@ def chat_reply(
         except Exception:
             content_type = ""
         if "text/event-stream" in content_type:
-            reply, _accumulator = _parse_sse(response)
+            reply, _accumulator = _parse_sse(response, deadline_seconds=stream_deadline)
             if native:
                 return reply
             # Text mode: ignore any tool_calls the model emitted unprompted.
@@ -265,12 +278,13 @@ def make_model_fn(
     max_tokens: int | None = None,
     retries: int = 2,
     sleep: Callable[[float], None] = time.sleep,
+    stream_deadline: float = 300.0,
 ) -> ModelFn:
     def _model_fn(messages: list[dict]) -> ModelReply:
         return chat_reply(
             config, messages,
             timeout=timeout, retries=retries, sleep=sleep,
-            protocol=protocol, max_tokens=max_tokens,
+            protocol=protocol, max_tokens=max_tokens, stream_deadline=stream_deadline,
         )
 
     return _model_fn
@@ -328,7 +342,7 @@ def probe_gateway(config: Config, *, timeout: float = 30.0) -> ProbeResult:
             except Exception:
                 content_type = ""
             if "text/event-stream" in content_type:
-                reply, accumulator = _parse_sse(response)
+                reply, accumulator = _parse_sse(response, deadline_seconds=timeout)
                 return ProbeResult(
                     alias=alias,
                     streaming=accumulator.data_chunks > 0,
