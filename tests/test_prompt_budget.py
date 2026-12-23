@@ -26,7 +26,8 @@ class TestPromptBudget(unittest.TestCase):
         self.assertLessEqual(estimate_tokens(text), BUDGET_TOKENS)
 
     def test_sections_present(self):
-        names = {name for name, _ in prompt_stats(build_system_prompt(self.cwd))}
+        sections, _total = prompt_stats(build_system_prompt(self.cwd))
+        names = {name for name, _ in sections}
         for expected in ("Role", "Protocol", "Tools", "Safety", "Loop rules", "Project instructions"):
             self.assertIn(expected, names)
 
