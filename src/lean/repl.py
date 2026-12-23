@@ -34,6 +34,9 @@ Commands:
   /model [alias]         show or switch model alias (re-probes the alias)
   /models                list gateway model aliases
   /tokens                estimated tokens vs configured window
+  /status                model, workspace, session, tokens, router state
+  /reasoning             toggle display of model reasoning (TTY)
+  /expand [n]            show the nth most recent tool result in full
   /compact               summarize/trim history now (force)
   /resume [id]           resume a session by id/prefix (default: most recent)
   /fork [name]           copy the current session to a new id and continue there
@@ -152,8 +155,13 @@ def run_repl(
     def set_backups_dir() -> None:
         ctx.backups_dir = session_path.parent / "backups" / session_path.stem
 
+    recent_results: list[dict] = []
+
     def emit(event: dict) -> None:
         writer.append(event)
+        if event.get("type") == "tool_result":
+            recent_results.append(event)
+            del recent_results[:-20]
         if renderer is None:
             return
         kind = event.get("type")
@@ -192,11 +200,18 @@ def run_repl(
         }
     )
     emit_probe()
-    out(f"lean {config.model} ({resolved}) — /help for commands, Ctrl-D to exit")
+    out(f"lean {config.model} ({resolved}) · {workspace} · session {session_path.stem}")
+    out("— /help for commands, Ctrl-D to exit")
+
+    def prompt_text() -> str:
+        used = estimate_messages_tokens(messages)
+        window = config.window or 0
+        meter = f"[{used / 1000:.1f}K/{window / 1000:.0f}K] " if window else ""
+        return f"{meter}{_PROMPT}"
 
     def read_task_line() -> str | None:
         """Read one logical line (backslash continuation). None = cancelled/EOF handled by caller flags."""
-        line = read_line(_PROMPT)
+        line = read_line(prompt_text())
         while line.rstrip().endswith("\\"):
             line = line.rstrip()[:-1] + "\n" + read_line(_CONTINUATION)
         return line
@@ -247,6 +262,33 @@ def run_repl(
                     used = estimate_messages_tokens(messages)
                     pct = (used / config.window * 100) if config.window else 0
                     out(f"tokens: {used} / window {config.window} ({pct:.0f}%)")
+                elif command == "status":
+                    used = estimate_messages_tokens(messages)
+                    out(f"model: {config.model} (protocol {resolved})")
+                    out(f"workspace: {workspace}")
+                    out(f"session: {session_path.stem}")
+                    out(f"tokens: {used} / {config.window}")
+                    started = bool(getattr(supervisor, "started_by_us", False))
+                    out(f"router: {'started by this L' if started else 'not started by this L'}")
+                elif command == "reasoning":
+                    if renderer is not None and hasattr(renderer, "show_reasoning"):
+                        renderer.show_reasoning = not renderer.show_reasoning
+                        out(f"reasoning display: {'on' if renderer.show_reasoning else 'off'}")
+                    else:
+                        out("reasoning display needs a TTY renderer")
+                elif command == "expand":
+                    try:
+                        index = int(arg) if arg else 1
+                    except ValueError:
+                        index = 1
+                    if not recent_results:
+                        out("no tool results yet")
+                    elif index < 1 or index > len(recent_results):
+                        out(f"only {len(recent_results)} recent tool results")
+                    else:
+                        event = recent_results[-index]
+                        out(f"[{event.get('name')} exit {event.get('exit')}]")
+                        out(str(event.get("output", "")))
                 elif command == "compact":
                     result = compact_history(
                         messages, window=config.window, summarize_fn=model_fn, force=True

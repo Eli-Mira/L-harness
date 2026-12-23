@@ -12,6 +12,7 @@ import json
 import sys
 from typing import TextIO
 
+from .markdown import MarkdownStream
 from .terminal import Spinner, paint
 
 
@@ -91,13 +92,20 @@ class LiveRenderer(PlainRenderer):
         self.show_reasoning = show_reasoning
         self.spinner = Spinner(self.err, enabled=color)
         self._reasoning_chars = 0
+        self._markdown = MarkdownStream(self._write, color=color)
+        self._wrote_text = False
+
+    def _write(self, text: str) -> None:
+        self.stream.write(text)
+        self.stream.flush()
 
     def _p(self, text: str, role: str) -> str:
         return paint(text, role, self.color)
 
     def text_delta(self, text: str) -> None:
         self.spinner.stop()
-        super().text_delta(text)
+        self._markdown.feed(text)
+        self._wrote_text = True
 
     def reasoning(self, text: str) -> None:
         self._reasoning_chars += len(text)
@@ -145,4 +153,10 @@ class LiveRenderer(PlainRenderer):
 
     def final(self, text: str) -> None:
         self.spinner.stop()
-        super().final(text)
+        self._markdown.flush()
+        if self._wrote_text:
+            self._write("\n")
+            self._wrote_text = False
+        elif text.strip():
+            self._write(text + "\n")
+        self._reasoning_chars = 0

@@ -31,9 +31,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Callable
+
+from .terminal import color_enabled, paint
 
 MAX_READ_LINES = 200
 MAX_READ_CHARS = 12_000
@@ -253,15 +256,36 @@ def elide(text: str, cap: int = DEFAULT_OUTPUT_CAP) -> tuple[str, bool]:
     return text[:head] + marker + (text[len(text) - tail :] if tail else ""), True
 
 
-def format_tool_approval_prompt(name: str, args: dict) -> str:
+def format_tool_approval_prompt(name: str, args: dict, color: bool | None = None) -> str:
+    """Approval card: full command, timeout and the diff preview - never truncated."""
+    if color is None:
+        color = color_enabled(stream=sys.stderr)
     visible = {k: v for k, v in args.items() if k != "_preview"}
-    detail = visible.get("command") or visible.get("path") or json.dumps(visible, ensure_ascii=False, default=str)
-    detail = str(detail)
-    if len(detail) > 200:
-        detail = detail[:200] + "..."
-    preview = str(args.get("_preview") or "")
-    middle = f"\n{preview}" if preview else ""
-    return f"[{name}] {detail}{middle}\n[E]xecute once, [D]eny, [A]lways allow this session? "
+    command = visible.get("command")
+    if isinstance(command, str) and command.strip():
+        detail = command  # the approver must see the whole command
+    else:
+        detail = str(
+            visible.get("path") or json.dumps(visible, ensure_ascii=False, default=str)
+        )
+    lines = [f"[{name}] {detail}"]
+    if name == "bash" and visible.get("timeout") is not None:
+        lines.append(f"timeout: {visible.get('timeout')}s")
+    preview = args.get("_preview")
+    if isinstance(preview, str) and preview.strip():
+        for line in preview.splitlines():
+            if line.startswith(("+++", "---")):
+                lines.append(paint(line, "bold", color))
+            elif line.startswith("+"):
+                lines.append(paint(line, "ok", color))
+            elif line.startswith("-"):
+                lines.append(paint(line, "err", color))
+            elif line.startswith("@@"):
+                lines.append(paint(line, "accent", color))
+            else:
+                lines.append(line)
+    lines.append("[E]xecute once, [D]eny, [A]lways allow this session? ")
+    return "\n".join(lines)
 
 
 class InteractiveApprover:
