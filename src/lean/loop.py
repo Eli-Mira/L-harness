@@ -16,8 +16,17 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
 
+from .context import repair_history
 from .prompt import estimate_tokens
-from .protocol import Done, ProtocolError, ToolCall, format_error_message, parse_reply
+from .protocol import (
+    Done,
+    MalformedToolCall,
+    ProtocolError,
+    ToolCall,
+    TruncatedToolCall,
+    format_error_message,
+    parse_reply,
+)
 from .tools import ToolContext, execute_tool
 
 DEFAULT_MAX_TURNS = 10
@@ -31,10 +40,25 @@ class Outcome(Enum):
     STOP = "stop"
 
 
+class ContextLengthExceeded(Exception):
+    """Raised by the model layer when the gateway rejects for context size.
+
+    The loop turns this into a COMPACT outcome (research Q4/Q7); the M4
+    summarizer will consume that outcome instead of stopping.
+    """
+
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
 @dataclass(frozen=True)
 class ModelReply:
     text: str
     finish_reason: str | None = None
+    tool_calls: tuple[ToolCall, ...] = ()  # native protocol (empty in text mode)
+    error: str | None = None  # native parse failure surfaced by the gateway layer
 
 
 @dataclass
@@ -66,12 +90,61 @@ def tool_signature(name: str, args: dict) -> str:
     return json.dumps({"name": name, "args": args}, sort_keys=True, ensure_ascii=False, default=str)
 
 
-def _assistant_event(text: str, tool_call: ToolCall | None) -> dict:
+def _assistant_event(
+    text: str,
+    tool_call: ToolCall | None = None,
+    tool_calls: tuple[ToolCall, ...] = (),
+) -> dict:
+    """Unified assistant event for both protocols (tool_call + tool_calls)."""
+    calls = tool_calls or ((tool_call,) if tool_call is not None else ())
     return {
         "type": "assistant",
         "text": text,
-        "tool_call": {"name": tool_call.name, "args": tool_call.args} if tool_call else None,
+        "tool_call": {"name": calls[0].name, "args": calls[0].args} if calls else None,
+        "tool_calls": [{"name": call.name, "args": call.args} for call in calls],
     }
+
+
+def _streak_len(recent: list[str] | tuple[str, ...], signature: str) -> int:
+    streak = 0
+    for previous in reversed(recent):
+        if previous == signature:
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def _doom_message(call: ToolCall, doom_limit: int) -> str:
+    detail = json.dumps(call.args, ensure_ascii=False, default=str)[:120]
+    return (
+        f"doom loop: identical tool call repeated {doom_limit} times in a row "
+        f"({call.name} {detail}); stopped and asking — change approach"
+    )
+
+
+def _render_native_content(text: str, calls: tuple[ToolCall, ...]) -> str:
+    """Canonical history form: native calls rendered as text tool blocks."""
+    parts = [text] if text.strip() else []
+    for call in calls:
+        block = json.dumps({"name": call.name, "args": call.args}, ensure_ascii=False)
+        parts.append(f"```tool\n{block}\n```")
+    return "\n".join(parts)
+
+
+def _error_turn(
+    reply: ModelReply,
+    assistant_msg: dict,
+    exc: ProtocolError,
+    prefix_events: list[dict],
+) -> TurnResult:
+    correction = {"role": "user", "content": format_error_message(exc)}
+    return TurnResult(
+        Outcome.CONTINUE,
+        prefix_events + [_assistant_event(reply.text, None), {"type": "error", "error": str(exc)}],
+        [assistant_msg, correction],
+        error=str(exc),
+    )
 
 
 def run_turn(
@@ -83,43 +156,78 @@ def run_turn(
     recent_signatures: tuple[str, ...] = (),
     doom_limit: int = DEFAULT_DOOM_LIMIT,
 ) -> TurnResult:
-    if estimate_messages_tokens(messages) > window * COMPACT_THRESHOLD:
-        return TurnResult(Outcome.COMPACT, [], [])
+    messages, repairs = repair_history(messages)
+    repair_events = [{"type": "repair", "repairs": repairs}] if repairs else []
 
-    reply = model_fn(list(messages))
+    if estimate_messages_tokens(messages) > window * COMPACT_THRESHOLD:
+        return TurnResult(Outcome.COMPACT, repair_events, [])
+
+    try:
+        reply = model_fn(list(messages))
+    except ContextLengthExceeded:
+        return TurnResult(Outcome.COMPACT, repair_events, [])
     assistant_msg = {"role": "assistant", "content": reply.text}
+
+    # Native parse failure surfaced by the gateway layer: re-prompt, execute nothing.
+    if reply.error:
+        return _error_turn(reply, assistant_msg, MalformedToolCall(reply.error), repair_events)
+
+    # Native protocol: structured tool calls execute sequentially, in order.
+    if reply.tool_calls:
+        native_msg = {
+            "role": "assistant",
+            "content": _render_native_content(reply.text, reply.tool_calls),
+        }
+        if reply.finish_reason == "length":
+            return _error_turn(
+                reply, native_msg,
+                TruncatedToolCall(
+                    "native tool call truncated (finish_reason=length); "
+                    "the call was not executed — re-issue it concisely"
+                ),
+                repair_events,
+            )
+        virtual = list(recent_signatures)
+        for call in reply.tool_calls:
+            signature = tool_signature(call.name, call.args)
+            if _streak_len(virtual, signature) + 1 >= doom_limit:
+                message = _doom_message(call, doom_limit)
+                return TurnResult(
+                    Outcome.STOP,
+                    repair_events
+                    + [_assistant_event(reply.text, None, reply.tool_calls), {"type": "error", "error": message}],
+                    [native_msg],
+                    error=message,
+                )
+            virtual.append(signature)
+        events = repair_events + [_assistant_event(reply.text, None, reply.tool_calls)]
+        added = [native_msg]
+        for call in reply.tool_calls:
+            result = execute_tool(call.name, call.args, ctx)  # permission gate lives in tools
+            events.append(result.to_event())
+            added.append({"role": "user", "content": result.observation_text()})
+        return TurnResult(Outcome.CONTINUE, events, added)
 
     try:
         parsed = parse_reply(reply.text, reply.finish_reason)
     except ProtocolError as exc:
-        correction = {"role": "user", "content": format_error_message(exc)}
-        return TurnResult(
-            Outcome.CONTINUE,
-            [_assistant_event(reply.text, None), {"type": "error", "error": str(exc)}],
-            [assistant_msg, correction],
-            error=str(exc),
-        )
+        return _error_turn(reply, assistant_msg, exc, repair_events)
 
     if isinstance(parsed, Done):
-        return TurnResult(Outcome.STOP, [_assistant_event(reply.text, None)], [assistant_msg])
+        return TurnResult(
+            Outcome.STOP,
+            repair_events + [_assistant_event(reply.text, None)],
+            [assistant_msg],
+        )
 
     # Doom-loop guard: refuse to execute the Nth identical call in a row.
     signature = tool_signature(parsed.name, parsed.args)
-    streak = 0
-    for previous in reversed(recent_signatures):
-        if previous == signature:
-            streak += 1
-        else:
-            break
-    if streak + 1 >= doom_limit:
-        detail = json.dumps(parsed.args, ensure_ascii=False, default=str)[:120]
-        message = (
-            f"doom loop: identical tool call repeated {doom_limit} times in a row "
-            f"({parsed.name} {detail}); stopped and asking — change approach"
-        )
+    if _streak_len(recent_signatures, signature) + 1 >= doom_limit:
+        message = _doom_message(parsed, doom_limit)
         return TurnResult(
             Outcome.STOP,
-            [_assistant_event(reply.text, parsed), {"type": "error", "error": message}],
+            repair_events
+            + [_assistant_event(reply.text, parsed), {"type": "error", "error": message}],
             [assistant_msg],
             error=message,
         )
@@ -128,7 +236,7 @@ def run_turn(
     observation = {"role": "user", "content": result.observation_text()}
     return TurnResult(
         Outcome.CONTINUE,
-        [_assistant_event(reply.text, parsed), result.to_event()],
+        repair_events + [_assistant_event(reply.text, parsed), result.to_event()],
         [assistant_msg, observation],
     )
 
@@ -150,6 +258,13 @@ def run_loop(
     turns = 0
     for _ in range(max_turns):
         turns += 1
+        repaired, repairs = repair_history(current)
+        if repairs:
+            current = repaired
+            event = {"type": "repair", "repairs": repairs}
+            all_events.append(event)
+            if on_event is not None:
+                on_event(event)
         turn = run_turn(
             current, model_fn, ctx,
             window=window,
@@ -174,8 +289,13 @@ def run_loop(
         else:
             consecutive_errors = 0
             for event in turn.events:
-                call = event.get("tool_call") if event.get("type") == "assistant" else None
-                if isinstance(call, dict) and "name" in call:
-                    recent_signatures.append(tool_signature(str(call["name"]), call.get("args") or {}))
+                if event.get("type") != "assistant":
+                    continue
+                calls = event.get("tool_calls")
+                if not calls and isinstance(event.get("tool_call"), dict):
+                    calls = [event["tool_call"]]
+                for call in calls or []:
+                    if isinstance(call, dict) and "name" in call:
+                        recent_signatures.append(tool_signature(str(call["name"]), call.get("args") or {}))
     message = f"stopped: max turns ({max_turns}) exceeded without a final answer"
     return LoopResult(Outcome.STOP, current, all_events, message, turns)

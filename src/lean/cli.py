@@ -1,9 +1,13 @@
-"""Command-line interface for lean.
+"""Command-line interface for lean (launch command: ``L``).
 
 - ``--show-prompt-stats``: per-section baseline-prompt token counts (M0).
+- ``--list-models``: authenticated ``GET /v1/models`` alias list (M3).
 - ``--one-shot "task"``: headless loop against the gateway; session events
   are written as JSONL to the session file and echoed to stdout (M1).
-  Non-interactive, so shell commands run only with explicit ``--approve-all``.
+  Non-interactive, so shell commands run only with explicit ``--approve-all``
+  (or ``--ask`` for the interactive E/D/A approver, prompts on stderr).
+- ``--protocol auto|text|native``: auto probes the alias (M3) and picks
+  native only when the probe passes; text is always the fallback.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import load_config, sessions_dir
-from .gateway import GatewayError, make_model_fn
+from .gateway import GatewayError, ProbeCache, list_models, make_model_fn, probe_gateway
 from .loop import Outcome, run_loop
 from .prompt import BUDGET_TOKENS, build_system_prompt, estimate_tokens, format_prompt_stats
 from .session import SessionWriter, new_session_id
@@ -23,10 +27,11 @@ from .tools import InteractiveApprover, ToolContext
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="lean", description="Ultra-lean terminal coding harness.")
+    parser = argparse.ArgumentParser(prog="L", description="Ultra-lean terminal coding harness.")
     parser.add_argument("--model", default=None, help="model alias (default: config/env)")
     parser.add_argument("--base-url", default=None, help="gateway base URL including /v1")
-    parser.add_argument("--protocol", choices=["text", "native"], default=None)
+    parser.add_argument("--protocol", choices=["auto", "text", "native"], default=None,
+                        help="auto (default): probe the alias, native only if it passes")
     parser.add_argument("--window", type=int, default=None, help="assumed context window (tokens)")
     parser.add_argument("--show-prompt-stats", action="store_true",
                         help="print per-section baseline prompt token counts and exit")
@@ -39,6 +44,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session-file", default=None, help="JSONL session path for --one-shot")
     parser.add_argument("--max-turns", type=int, default=10)
     parser.add_argument("--timeout", type=float, default=120.0, help="gateway/tool timeout seconds")
+    parser.add_argument("--list-models", action="store_true",
+                        help="list gateway model aliases (authenticated /models) and exit")
     parser.add_argument("--verbose", action="store_true", help="show tracebacks on error")
     return parser
 
@@ -60,10 +67,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.protocol == "native":
-        print("lean: the native tool protocol arrives in M3; use --protocol text", file=sys.stderr)
-        return 2
-
     try:
         config = load_config(overrides=_config_overrides(args))
     except Exception as exc:  # ConfigError and friends: show the message, not a stack
@@ -71,6 +74,16 @@ def main(argv: list[str] | None = None) -> int:
             raise
         print(f"lean: configuration error: {exc}", file=sys.stderr)
         return 2
+
+    if args.list_models:
+        try:
+            models = list_models(config, timeout=args.timeout)
+        except GatewayError as exc:
+            print(f"lean: {exc}", file=sys.stderr)
+            return 1
+        for alias in models:
+            print(alias)
+        return 0
 
     workspace = Path.cwd()
     try:
@@ -109,7 +122,29 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         backups_dir=session_path.parent / "backups" / session_path.stem,
     )
-    model_fn = make_model_fn(config, timeout=args.timeout)
+    # Protocol resolution: --protocol/config forces text|native; auto probes
+    # the alias once (cached per alias) and native wins only if it passes.
+    probe_result = None
+    resolved_protocol = config.protocol
+    if resolved_protocol == "auto":
+        # Probe with the CLI timeout: this router can be slow to first token.
+        probe_result = ProbeCache(probe_fn=lambda cfg: probe_gateway(cfg, timeout=args.timeout)).get(config)
+        resolved_protocol = "native" if probe_result.native_tools else "text"
+    elif resolved_protocol not in ("text", "native"):
+        print(
+            f"lean: unknown protocol {config.protocol!r} in config; using text",
+            file=sys.stderr,
+        )
+        resolved_protocol = "text"
+    if probe_result is not None:
+        print(
+            f"lean: probe {config.model}: streaming={probe_result.streaming} "
+            f"native_tools={probe_result.native_tools} "
+            f"tool_call_index={probe_result.tool_call_index} -> {resolved_protocol}"
+            + (f" error={probe_result.error}" if probe_result.error else ""),
+            file=sys.stderr,
+        )
+    model_fn = make_model_fn(config, timeout=args.timeout, protocol=resolved_protocol)
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": args.one_shot},
@@ -128,11 +163,23 @@ def main(argv: list[str] | None = None) -> int:
                 "id": session_path.stem,
                 "cwd": str(workspace),
                 "model": config.model,
-                "protocol": config.protocol,
+                "protocol": resolved_protocol,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
         )
         emit({"type": "user", "text": args.one_shot})
+        if probe_result is not None:
+            emit(
+                {
+                    "type": "probe",
+                    "alias": config.model,
+                    "streaming": probe_result.streaming,
+                    "native_tools": probe_result.native_tools,
+                    "tool_call_index": probe_result.tool_call_index,
+                    "protocol": resolved_protocol,
+                    "error": probe_result.error,
+                }
+            )
         result = run_loop(
             messages,
             model_fn,

@@ -90,6 +90,50 @@ def tool_prompt_lines() -> str:
     return "\n".join(spec.summary for spec in TOOL_SPECS.values())
 
 
+_TOOL_PARAMETERS: dict[str, tuple[list[str], dict]] = {
+    "read": (["path"], {"path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}),
+    "write": (["path", "content"], {"path": {"type": "string"}, "content": {"type": "string"}}),
+    "edit": (
+        ["path", "old", "new"],
+        {
+            "path": {"type": "string"},
+            "old": {"type": "string"},
+            "new": {"type": "string"},
+            "replace_all": {"type": "boolean"},
+        },
+    ),
+    "bash": (["command"], {"command": {"type": "string"}, "timeout": {"type": "number"}}),
+    "glob": (["pattern"], {"pattern": {"type": "string"}, "path": {"type": "string"}}),
+    "grep": (
+        ["pattern"],
+        {"pattern": {"type": "string"}, "path": {"type": "string"}, "regex": {"type": "boolean"}},
+    ),
+}
+
+
+def openai_tool_schemas() -> list[dict]:
+    """OpenAI ``tools`` payload for the native protocol (one entry per tool)."""
+    schemas: list[dict] = []
+    for name, spec in TOOL_SPECS.items():
+        required, properties = _TOOL_PARAMETERS[name]
+        schemas.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": spec.summary,
+                    "parameters": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                        "additionalProperties": True,
+                    },
+                },
+            }
+        )
+    return schemas
+
+
 @dataclass
 class ToolContext:
     workspace: Path

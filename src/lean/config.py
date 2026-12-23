@@ -3,23 +3,25 @@
 Precedence (first hit wins): CLI overrides > environment > config.toml > defaults.
 
 - Env vars: ``LEAN_BASE_URL``, ``LEAN_API_KEY``, ``LEAN_MODEL``,
-  ``LEAN_PROTOCOL``, ``LEAN_WINDOW``, ``LEAN_KEY_FILE``.
+  ``LEAN_PROTOCOL`` (``auto``/``text``/``native``), ``LEAN_WINDOW``,
+  ``LEAN_KEY_FILE`` and ``LEAN_GATEWAY_KEY`` (both: path to a key file).
 - Config file: ``$XDG_CONFIG_HOME/lean/config.toml`` (or ``~/.config/lean/``),
   parsed with stdlib ``tomllib``. Shape::
 
       [gateway]
       base_url = "http://127.0.0.1:8791/v1"
       model = "uncensored-auto"
-      protocol = "text"
+      protocol = "auto"
       window = 32768
 
       [models."uncensored-auto"]
       window = 32768
-      protocol = "text"
+      protocol = "auto"
 
-- API key, in order: ``LEAN_API_KEY`` env, then the ``gateway.key`` file in the
-  config dir (or ``LEAN_KEY_FILE``), then ``[gateway] api_key`` in config.toml.
-  The key is never logged and is redacted from ``repr``.
+- API key, in order: ``LEAN_API_KEY`` env, then key files
+  (``LEAN_GATEWAY_KEY`` path, ``LEAN_KEY_FILE`` path, ``<config>/gateway.key``,
+  ``~/.config/uncensored-router.key``), then ``[gateway] api_key`` in
+  config.toml. The key is never logged and is redacted from ``repr``.
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from typing import Mapping
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8791/v1"
 DEFAULT_MODEL = "uncensored-auto"
-DEFAULT_PROTOCOL = "text"
+DEFAULT_PROTOCOL = "auto"  # M3: capability probe decides; text is the fallback
 DEFAULT_WINDOW = 32768
 
 
@@ -135,9 +137,19 @@ def load_config(
     if not api_key:
         api_key = environ.get("LEAN_API_KEY", "")
     if not api_key:
-        key_path_env = environ.get("LEAN_KEY_FILE", "")
-        key_path = Path(key_path_env) if key_path_env else home / "gateway.key"
-        api_key = _read_key_file(key_path)
+        candidates: list[Path] = []
+        gateway_key_env = environ.get("LEAN_GATEWAY_KEY", "")
+        if gateway_key_env:
+            candidates.append(Path(gateway_key_env))
+        key_file_env = environ.get("LEAN_KEY_FILE", "")
+        if key_file_env:
+            candidates.append(Path(key_file_env))
+        candidates.append(home / "gateway.key")
+        candidates.append(home.parent / "uncensored-router.key")
+        for candidate in candidates:
+            api_key = _read_key_file(candidate)
+            if api_key:
+                break
     if not api_key and gateway.get("api_key"):
         api_key = str(gateway["api_key"])
 

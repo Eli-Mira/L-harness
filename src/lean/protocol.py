@@ -157,6 +157,91 @@ def parse_reply(text: str, finish_reason: str | None = None) -> ToolCall | Done:
     return _to_outcome(_loads_with_repair(raw), raw)
 
 
+class NativeAccumulator:
+    """Accumulates streamed OpenAI ``tool_calls`` deltas into ToolCalls.
+
+    Deltas are merged by ``index`` when present. Some compatible endpoints
+    omit ``index`` entirely (simonw/llm 0.37.3 bug): then deltas append to
+    the last call, which is the only sane interpretation of that stream.
+    Function name/arguments may themselves arrive split across chunks.
+    """
+
+    def __init__(self) -> None:
+        self._text_parts: list[str] = []
+        self._calls: list[dict[str, str]] = []
+        self.finish_reason: str | None = None
+        self.data_chunks = 0
+        self._saw_tool_delta = False
+        self._all_indexed = True
+
+    @property
+    def text(self) -> str:
+        return "".join(self._text_parts)
+
+    @property
+    def tool_call_index_present(self) -> bool:
+        return self._saw_tool_delta and self._all_indexed
+
+    def _slot(self, index: object) -> dict[str, str]:
+        if index is None:
+            self._all_indexed = False
+            if not self._calls:
+                self._calls.append({"id": "", "name": "", "args": ""})
+            return self._calls[-1]
+        try:
+            position = max(int(index), 0)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            self._all_indexed = False
+            if not self._calls:
+                self._calls.append({"id": "", "name": "", "args": ""})
+            return self._calls[-1]
+        while len(self._calls) <= position:
+            self._calls.append({"id": "", "name": "", "args": ""})
+        return self._calls[position]
+
+    def feed_choice(self, choice: dict) -> None:
+        self.data_chunks += 1
+        delta = choice.get("delta") or {}
+        content = delta.get("content")
+        if isinstance(content, str):
+            self._text_parts.append(content)
+        for tool_delta in delta.get("tool_calls") or []:
+            if not isinstance(tool_delta, dict):
+                continue
+            self._saw_tool_delta = True
+            slot = self._slot(tool_delta.get("index"))
+            function = tool_delta.get("function") or {}
+            if isinstance(function.get("name"), str):
+                slot["name"] += function["name"]
+            if isinstance(function.get("arguments"), str):
+                slot["args"] += function["arguments"]
+            if isinstance(tool_delta.get("id"), str) and tool_delta["id"]:
+                slot["id"] = tool_delta["id"]
+        if choice.get("finish_reason"):
+            self.finish_reason = str(choice["finish_reason"])
+
+    def finish(self) -> tuple[str, tuple[ToolCall, ...], str | None]:
+        calls: list[ToolCall] = []
+        for slot in self._calls:
+            if not slot["name"]:
+                continue
+            raw = slot["args"].strip() or "{}"
+            try:
+                args = json.loads(raw)
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise MalformedToolCall(
+                    f"native tool call arguments for {slot['name']!r} are not valid JSON",
+                    raw=raw[:300],
+                ) from exc
+            if not isinstance(args, dict):
+                raise MalformedToolCall(
+                    f"native tool call arguments for {slot['name']!r} must be a JSON object",
+                    raw=raw[:300],
+                )
+            calls.append(ToolCall(slot["name"], args))
+        return self.text, tuple(calls), self.finish_reason
+
+
 def format_error_message(error: ProtocolError) -> str:
     """User-role correction message sent after a parse failure (re-prompt once)."""
     return (

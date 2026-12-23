@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
+L = "lean.cli:main"
 lean = "lean.cli:main"
 
 [tool.setuptools.packages.find]
