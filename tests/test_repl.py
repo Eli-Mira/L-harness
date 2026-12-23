@@ -85,6 +85,7 @@ class ReplCase(unittest.TestCase):
             probe_cache=ProbeCache(probe_fn=probe_fn),
             model_factory=lambda c, p: model,
             models_fn=lambda c: models or ["m1", "m2"],
+            history_path=self.root / "history",
             max_turns=10,
         )
         return rc, out, model, probed, ctx

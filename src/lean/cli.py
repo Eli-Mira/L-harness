@@ -22,6 +22,7 @@ from .config import load_config, sessions_dir
 from .gateway import GatewayError, ProbeCache, list_models, make_model_fn, probe_gateway
 from .loop import Outcome, run_loop
 from .prompt import BUDGET_TOKENS, build_system_prompt, estimate_tokens, format_prompt_stats
+from .repl import run_repl
 from .session import SessionWriter, new_session_id
 from .tools import InteractiveApprover, ToolContext
 
@@ -50,6 +51,31 @@ def build_parser() -> argparse.ArgumentParser:
                         help="list gateway model aliases (authenticated /models) and exit")
     parser.add_argument("--verbose", action="store_true", help="show tracebacks on error")
     return parser
+
+
+def _resolve_protocol(config, probe_cache: ProbeCache, timeout: float):
+    """Resolve auto/text/native for the configured alias (probe cached per alias)."""
+    probe_result = None
+    resolved = config.protocol
+    if resolved == "auto":
+        # Probe with the CLI timeout: this router can be slow to first token.
+        probe_result = probe_cache.get(config)
+        resolved = "native" if probe_result.native_tools else "text"
+    elif resolved not in ("text", "native"):
+        print(
+            f"lean: unknown protocol {config.protocol!r} in config; using text",
+            file=sys.stderr,
+        )
+        resolved = "text"
+    if probe_result is not None:
+        print(
+            f"lean: probe {config.model}: streaming={probe_result.streaming} "
+            f"native_tools={probe_result.native_tools} "
+            f"tool_call_index={probe_result.tool_call_index} -> {resolved}"
+            + (f" error={probe_result.error}" if probe_result.error else ""),
+            file=sys.stderr,
+        )
+    return resolved, probe_result
 
 
 def _config_overrides(args: argparse.Namespace) -> dict:
@@ -102,12 +128,23 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if estimate_tokens(system_prompt) <= BUDGET_TOKENS else 1
 
     if not args.one_shot:
-        print(
-            'lean: interactive mode is not implemented yet; use --one-shot "task" '
-            "or --show-prompt-stats",
-            file=sys.stderr,
+        approver = None
+        if not args.approve_all:
+            approver = InteractiveApprover(output_fn=lambda text: print(text, file=sys.stderr))
+        ctx = ToolContext(
+            workspace=workspace,
+            approve_all=args.approve_all,
+            approver=approver,
+            timeout=args.timeout,
         )
-        return 2
+        return run_repl(
+            config=config,
+            workspace=workspace,
+            system_prompt=system_prompt,
+            ctx=ctx,
+            max_turns=args.max_turns,
+            timeout=args.timeout,
+        )
 
     session_path = (
         Path(args.session_file)
@@ -126,26 +163,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     # Protocol resolution: --protocol/config forces text|native; auto probes
     # the alias once (cached per alias) and native wins only if it passes.
-    probe_result = None
-    resolved_protocol = config.protocol
-    if resolved_protocol == "auto":
-        # Probe with the CLI timeout: this router can be slow to first token.
-        probe_result = ProbeCache(probe_fn=lambda cfg: probe_gateway(cfg, timeout=args.timeout)).get(config)
-        resolved_protocol = "native" if probe_result.native_tools else "text"
-    elif resolved_protocol not in ("text", "native"):
-        print(
-            f"lean: unknown protocol {config.protocol!r} in config; using text",
-            file=sys.stderr,
-        )
-        resolved_protocol = "text"
-    if probe_result is not None:
-        print(
-            f"lean: probe {config.model}: streaming={probe_result.streaming} "
-            f"native_tools={probe_result.native_tools} "
-            f"tool_call_index={probe_result.tool_call_index} -> {resolved_protocol}"
-            + (f" error={probe_result.error}" if probe_result.error else ""),
-            file=sys.stderr,
-        )
+    probe_cache = ProbeCache(probe_fn=lambda cfg: probe_gateway(cfg, timeout=args.timeout))
+    resolved_protocol, probe_result = _resolve_protocol(config, probe_cache, args.timeout)
     model_fn = make_model_fn(config, timeout=args.timeout, protocol=resolved_protocol)
     messages = [
         {"role": "system", "content": system_prompt},

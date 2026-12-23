@@ -24,6 +24,7 @@ Safety model:
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import json
 import os
@@ -149,15 +150,18 @@ class ToolContext:
     # resolved path -> (mtime_ns, size) captured at read/write/edit time
     read_files: dict[Path, tuple[int, int]] = field(default_factory=dict)
 
-    def bash_allowed(self, args: dict) -> bool:
+    def approved(self, name: str, args: dict) -> bool:
         if self.approve_all:
             return True
         if self.approver is not None:
             try:
-                return bool(self.approver("bash", args))
+                return bool(self.approver(name, args))
             except Exception:
                 return False
         return False
+
+    def bash_allowed(self, args: dict) -> bool:
+        return self.approved("bash", args)
 
 
 @dataclass
@@ -216,11 +220,14 @@ def elide(text: str, cap: int = DEFAULT_OUTPUT_CAP) -> tuple[str, bool]:
 
 
 def format_tool_approval_prompt(name: str, args: dict) -> str:
-    detail = args.get("command") or args.get("path") or json.dumps(args, ensure_ascii=False, default=str)
+    visible = {k: v for k, v in args.items() if k != "_preview"}
+    detail = visible.get("command") or visible.get("path") or json.dumps(visible, ensure_ascii=False, default=str)
     detail = str(detail)
     if len(detail) > 200:
         detail = detail[:200] + "..."
-    return f"[{name}] {detail}\n[E]xecute once, [D]eny, [A]lways allow this session? "
+    preview = str(args.get("_preview") or "")
+    middle = f"\n{preview}" if preview else ""
+    return f"[{name}] {detail}{middle}\n[E]xecute once, [D]eny, [A]lways allow this session? "
 
 
 class InteractiveApprover:
@@ -258,6 +265,32 @@ class InteractiveApprover:
                 self._always = True
                 return True
             self._output("Please answer E, D or A.")
+
+
+def diff_preview(
+    old_text: str,
+    new_text: str,
+    path: str,
+    *,
+    max_lines: int = 40,
+    max_chars: int = 2000,
+) -> str:
+    """Bounded unified diff for approval prompts (write/edit previews)."""
+    lines = list(
+        difflib.unified_diff(
+            old_text.splitlines(),
+            new_text.splitlines(),
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            lineterm="",
+        )
+    )
+    if len(lines) > max_lines:
+        lines = lines[:max_lines] + [f"... diff truncated ({len(lines)} lines total)"]
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = elide(text, max_chars)[0]
+    return text or "(no changes)"
 
 
 _ENV_DENY_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
@@ -402,6 +435,16 @@ def _write(args: dict, ctx: ToolContext) -> ToolResult:
     existed = target.exists()
     if existed and target.is_dir():
         return _error("write", f"is a directory: {path_arg}")
+    if ctx.approver is not None and not ctx.approve_all:
+        old_text = ""
+        if existed:
+            try:
+                old_text = target.read_bytes().decode("utf-8", errors="replace")
+            except OSError:
+                old_text = ""
+        preview = diff_preview(old_text, content, str(path_arg))
+        if not ctx.approved("write", {**args, "_preview": preview}):
+            return _error("write", "permission denied: write declined at approval prompt")
     backup: str | None = None
     if existed:
         if target in ctx.read_files:
@@ -485,9 +528,13 @@ def _edit(args: dict, ctx: ToolContext) -> ToolResult:
             f"old string occurs {count} times in {path_arg} (ambiguous); "
             "widen the context or set replace_all=true",
         )
-    backup = _backup(ctx, target)
     updated = text.replace(needle, replacement) if replace_all else text.replace(needle, replacement, 1)
     replaced = count if replace_all else 1
+    if ctx.approver is not None and not ctx.approve_all:
+        preview = diff_preview(text, updated, str(path_arg))
+        if not ctx.approved("edit", {**args, "_preview": preview}):
+            return _error("edit", "permission denied: edit declined at approval prompt")
+    backup = _backup(ctx, target)
     try:
         target.write_bytes(updated.encode("utf-8"))
     except OSError as exc:
