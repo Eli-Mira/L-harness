@@ -19,7 +19,7 @@ from .gateway import GatewayError, make_model_fn
 from .loop import Outcome, run_loop
 from .prompt import BUDGET_TOKENS, build_system_prompt, estimate_tokens, format_prompt_stats
 from .session import SessionWriter, new_session_id
-from .tools import ToolContext
+from .tools import InteractiveApprover, ToolContext
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -34,6 +34,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="run one task non-interactively against the gateway")
     parser.add_argument("--approve-all", action="store_true",
                         help="auto-approve shell commands (explicit opt-in; off by default)")
+    parser.add_argument("--ask", action="store_true",
+                        help="ask interactively before shell commands (E/D/A); prompts go to stderr")
     parser.add_argument("--session-file", default=None, help="JSONL session path for --one-shot")
     parser.add_argument("--max-turns", type=int, default=10)
     parser.add_argument("--timeout", type=float, default=120.0, help="gateway/tool timeout seconds")
@@ -97,7 +99,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.session_file
         else sessions_dir() / f"{new_session_id(args.one_shot)}.jsonl"
     )
-    ctx = ToolContext(workspace=workspace, approve_all=args.approve_all, timeout=args.timeout)
+    approver = None
+    if args.ask and not args.approve_all:
+        approver = InteractiveApprover(output_fn=lambda text: print(text, file=sys.stderr))
+    ctx = ToolContext(
+        workspace=workspace,
+        approve_all=args.approve_all,
+        approver=approver,
+        timeout=args.timeout,
+        backups_dir=session_path.parent / "backups" / session_path.stem,
+    )
     model_fn = make_model_fn(config, timeout=args.timeout)
     messages = [
         {"role": "system", "content": system_prompt},

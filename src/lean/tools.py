@@ -1,23 +1,33 @@
-"""Model tools (M1: only ``bash`` and ``read``).
+"""Model tools: read, write, edit, bash, glob, grep (M2 complete set).
 
 Safety model:
 
-- ``read`` is read-only, confined to the workspace, and always allowed.
-- ``bash`` is the one dangerous tool. Model-supplied command text reaches a
-  shell through exactly one documented invocation — ``subprocess.run(
+- All paths are confined to the workspace (resolved, symlink escapes refused).
+- ``bash`` is the one shell tool. Model-supplied command text reaches a shell
+  through exactly one documented invocation — ``subprocess.run(
   ["bash", "-c", command], ...)`` in ``_bash`` below (never ``shell=True``
   on a formatted string) — and only after the approval policy passes:
-  explicit ``approve_all``, or an injected approver callback, else denied.
-  Every run is a fresh subshell (no stateful shell), with a timeout and
-  head+tail output elision.
+  explicit ``approve_all``, or an injected approver callback (see
+  ``InteractiveApprover`` for the E/D/A console UX), else denied. Every run
+  is a fresh subshell, with a timeout and head+tail output elision.
+- ``write`` refuses to overwrite an existing file unless it was read this
+  session (and unchanged since) or ``approve_all`` is set.
+- ``edit`` requires read-before-edit plus an unchanged mtime/size, and a
+  unique ``old`` match (count reported on refusal; never fuzzy-applied).
+- Before any overwrite/edit, the previous content is copied to the session
+  backups dir (``ToolContext.backups_dir``) for a future ``/undo-last-edit``.
 """
 
 from __future__ import annotations
 
+import fnmatch
+import json
 import os
+import re
+import shutil
 import subprocess
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
 from typing import Callable
 
 MAX_READ_LINES = 200
@@ -25,6 +35,14 @@ MAX_READ_CHARS = 12_000
 DEFAULT_OUTPUT_CAP = 10_000
 DEFAULT_TIMEOUT = 120.0
 MAX_TIMEOUT = 600.0
+MAX_WRITE_CHARS = 256_000
+MAX_EDIT_CHARS = 1_000_000
+GLOB_MAX_RESULTS = 200
+GREP_MAX_HITS = 100
+GREP_MAX_OUTPUT = 8_000
+GREP_MAX_FILE_BYTES = 2_000_000
+MAX_SCAN_FILES = 50_000
+_SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".mypy_cache", ".pytest_cache"}
 
 
 @dataclass(frozen=True)
@@ -34,15 +52,35 @@ class ToolSpec:
 
 
 TOOL_SPECS: dict[str, ToolSpec] = {
+    "read": ToolSpec(
+        "read",
+        '- read: args {"path": str, "offset": optional 1-based line, "limit": optional lines}. '
+        "Caps at ~200 lines / 12 KB per call; page with offset to see more.",
+    ),
+    "write": ToolSpec(
+        "write",
+        '- write: args {"path": str, "content": str}. Creates a file, or overwrites one read '
+        "this session. Content capped at 256K chars; parents created.",
+    ),
+    "edit": ToolSpec(
+        "edit",
+        '- edit: args {"path": str, "old": str, "new": str, "replace_all": optional bool}. '
+        "Read first; old must match exactly once (count reported otherwise).",
+    ),
     "bash": ToolSpec(
         "bash",
         '- bash: args {"command": str, "timeout": optional seconds}. Runs one command in a fresh '
         "shell in the workspace; output is capped and elided head+tail.",
     ),
-    "read": ToolSpec(
-        "read",
-        '- read: args {"path": str, "offset": optional 1-based line, "limit": optional lines}. '
-        "Caps at ~200 lines / 12 KB per call; page with offset to see more.",
+    "glob": ToolSpec(
+        "glob",
+        '- glob: args {"pattern": str, "path": optional dir}. Sorted workspace-relative '
+        "matches capped at 200; skips .git/node_modules/.venv.",
+    ),
+    "grep": ToolSpec(
+        "grep",
+        '- grep: args {"pattern": str, "path": optional file/dir, "regex": optional bool}. '
+        "Substring (or regex) search as path:line:text, capped at 100 hits.",
     ),
 }
 
@@ -59,6 +97,9 @@ class ToolContext:
     approver: Callable[[str, dict], bool] | None = None
     timeout: float = DEFAULT_TIMEOUT
     max_output_chars: int = DEFAULT_OUTPUT_CAP
+    backups_dir: Path | None = None
+    # resolved path -> (mtime_ns, size) captured at read/write/edit time
+    read_files: dict[Path, tuple[int, int]] = field(default_factory=dict)
 
     def bash_allowed(self, args: dict) -> bool:
         if self.approve_all:
@@ -79,6 +120,7 @@ class ToolResult:
     exit_code: int | None = None
     truncated: bool = False
     error: str | None = None
+    backup: str | None = None
 
     def to_event(self) -> dict:
         return {
@@ -89,6 +131,7 @@ class ToolResult:
             "output": self.output,
             "truncated": self.truncated,
             "error": self.error,
+            "backup": self.backup,
         }
 
     def observation_text(self) -> str:
@@ -124,6 +167,51 @@ def elide(text: str, cap: int = DEFAULT_OUTPUT_CAP) -> tuple[str, bool]:
     return text[:head] + marker + (text[len(text) - tail :] if tail else ""), True
 
 
+def format_tool_approval_prompt(name: str, args: dict) -> str:
+    detail = args.get("command") or args.get("path") or json.dumps(args, ensure_ascii=False, default=str)
+    detail = str(detail)
+    if len(detail) > 200:
+        detail = detail[:200] + "..."
+    return f"[{name}] {detail}\n[E]xecute once, [D]eny, [A]lways allow this session? "
+
+
+class InteractiveApprover:
+    """Console E/D/A approver (shell-gpt style): execute once / deny / always.
+
+    ``input_fn``/``output_fn`` are injectable for tests. EOF (or Ctrl-C)
+    denies. Once the user answers A, every later approval passes silently
+    for the rest of the session.
+    """
+
+    def __init__(self, input_fn=None, output_fn=print) -> None:
+        self._input = input if input_fn is None else input_fn
+        self._output = output_fn
+        self._always = False
+
+    @property
+    def always_allowed(self) -> bool:
+        return self._always
+
+    def __call__(self, name: str, args: dict) -> bool:
+        if self._always:
+            return True
+        prompt = format_tool_approval_prompt(name, args)
+        while True:
+            try:
+                answer = self._input(prompt)
+            except (EOFError, KeyboardInterrupt):
+                return False
+            choice = str(answer).strip().lower()
+            if choice in ("e", "execute", "y", "yes"):
+                return True
+            if choice in ("d", "deny", "n", "no"):
+                return False
+            if choice in ("a", "always"):
+                self._always = True
+                return True
+            self._output("Please answer E, D or A.")
+
+
 def _error(name: str, message: str) -> ToolResult:
     return ToolResult(name=name, ok=False, output=message, error=message)
 
@@ -134,15 +222,73 @@ def _decode(value: object) -> str:
     return str(value or "")
 
 
-def _read(args: dict, ctx: ToolContext) -> ToolResult:
-    path_arg = args.get("path")
+def _resolve(ctx: ToolContext, path_arg: object, name: str) -> tuple[Path | None, ToolResult | None]:
+    """Resolve a model-supplied path inside the workspace (symlink-safe)."""
     if not isinstance(path_arg, str) or not path_arg:
-        return _error("read", "read requires a string 'path' argument")
+        return None, _error(name, f"{name} requires a string 'path' argument")
     workspace = ctx.workspace.resolve()
     raw = Path(path_arg)
     target = (raw if raw.is_absolute() else workspace / raw).resolve()
     if not target.is_relative_to(workspace):
-        return _error("read", f"path escapes the workspace: {path_arg}")
+        return None, _error(name, f"path escapes the workspace: {path_arg}")
+    return target, None
+
+
+def _track(ctx: ToolContext, target: Path) -> None:
+    try:
+        st = target.stat()
+    except OSError:
+        return
+    ctx.read_files[target] = (st.st_mtime_ns, st.st_size)
+
+
+def _freshness_error(
+    ctx: ToolContext,
+    target: Path,
+    name: str,
+    *,
+    read_first_msg: str,
+    changed_msg: str,
+) -> ToolResult | None:
+    """Read-before-edit gate: tracked this session and unchanged since."""
+    tracked = ctx.read_files.get(target)
+    if tracked is None:
+        return _error(name, read_first_msg)
+    try:
+        st = target.stat()
+    except OSError:
+        return _error(name, changed_msg)
+    if (st.st_mtime_ns, st.st_size) != tracked:
+        return _error(name, changed_msg)
+    return None
+
+
+def _backup(ctx: ToolContext, target: Path) -> str | None:
+    if ctx.backups_dir is None:
+        return None
+    try:
+        rel = target.relative_to(ctx.workspace.resolve())
+        dest = ctx.backups_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(target, dest)
+        return str(dest)
+    except (OSError, ValueError):
+        return None
+
+
+def _walk_files(root: Path):
+    """Yield files under root in deterministic order, pruning heavy dirs."""
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for filename in sorted(filenames):
+            yield Path(dirpath) / filename
+
+
+def _read(args: dict, ctx: ToolContext) -> ToolResult:
+    target, err = _resolve(ctx, args.get("path"), "read")
+    if err is not None or target is None:
+        return err  # type: ignore[return-value]
+    path_arg = args.get("path")
     if not target.exists():
         return _error("read", f"file not found: {path_arg}")
     if target.is_dir():
@@ -151,6 +297,7 @@ def _read(args: dict, ctx: ToolContext) -> ToolResult:
         text = target.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         return _error("read", f"could not read {path_arg}: {exc}")
+    _track(ctx, target)
     try:
         offset = int(args.get("offset", 1))
         limit = int(args.get("limit", MAX_READ_LINES))
@@ -165,6 +312,223 @@ def _read(args: dict, ctx: ToolContext) -> ToolResult:
     body = "\n".join(selected)
     body, truncated = elide(body, MAX_READ_CHARS)
     return ToolResult(name="read", ok=True, output=body, exit_code=0, truncated=truncated)
+
+
+def _write(args: dict, ctx: ToolContext) -> ToolResult:
+    target, err = _resolve(ctx, args.get("path"), "write")
+    if err is not None or target is None:
+        return err  # type: ignore[return-value]
+    path_arg = args.get("path")
+    content = args.get("content")
+    if not isinstance(content, str):
+        return _error("write", "write requires a string 'content' argument")
+    if len(content) > MAX_WRITE_CHARS:
+        return _error("write", f"content exceeds {MAX_WRITE_CHARS} char cap")
+    existed = target.exists()
+    if existed and target.is_dir():
+        return _error("write", f"is a directory: {path_arg}")
+    backup: str | None = None
+    if existed:
+        if target in ctx.read_files:
+            fresh = _freshness_error(
+                ctx, target, "write",
+                read_first_msg="",
+                changed_msg=f"file changed since it was read ({path_arg}); re-read before overwriting",
+            )
+            if fresh is not None:
+                return fresh
+        elif not ctx.approve_all:
+            return _error(
+                "write",
+                "overwrite refused: read the file first or run with --approve-all",
+            )
+        backup = _backup(ctx, target)
+    else:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return _error("write", f"could not create parent directory for {path_arg}: {exc}")
+    try:
+        target.write_bytes(content.encode("utf-8"))
+    except OSError as exc:
+        return _error("write", f"could not write {path_arg}: {exc}")
+    _track(ctx, target)
+    verb = "created" if not existed else "written"
+    return ToolResult(
+        name="write", ok=True,
+        output=f"wrote {path_arg} ({len(content)} chars, {verb})",
+        exit_code=0, backup=backup,
+    )
+
+
+def _edit(args: dict, ctx: ToolContext) -> ToolResult:
+    target, err = _resolve(ctx, args.get("path"), "edit")
+    if err is not None or target is None:
+        return err  # type: ignore[return-value]
+    path_arg = args.get("path")
+    old, new = args.get("old"), args.get("new")
+    if not isinstance(old, str) or old == "":
+        return _error("edit", "edit requires a non-empty string 'old' argument")
+    if not isinstance(new, str):
+        return _error("edit", "edit requires a string 'new' argument")
+    if not target.exists():
+        return _error("edit", f"file not found: {path_arg}")
+    if target.is_dir():
+        return _error("edit", f"is a directory: {path_arg}")
+    fresh = _freshness_error(
+        ctx, target, "edit",
+        read_first_msg=f"read-before-edit refused: read the file first ({path_arg})",
+        changed_msg=f"file changed since it was read ({path_arg}); re-read before editing",
+    )
+    if fresh is not None:
+        return fresh
+    try:
+        raw = target.read_bytes()
+    except OSError as exc:
+        return _error("edit", f"could not read {path_arg}: {exc}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return _error("edit", f"{path_arg} is not a UTF-8 text file; edit refused")
+    if len(text) > MAX_EDIT_CHARS:
+        return _error("edit", f"file exceeds {MAX_EDIT_CHARS} char edit cap: {path_arg}")
+
+    crlf = "\r\n" in text
+
+    def nl(value: str) -> str:
+        value = value.replace("\r\n", "\n")
+        return value.replace("\n", "\r\n") if crlf else value
+
+    needle, replacement = nl(old), nl(new)
+    count = text.count(needle)
+    if count == 0:
+        return _error("edit", f"old string occurs 0 times in {path_arg}; widen the context and retry")
+    replace_all = bool(args.get("replace_all"))
+    if count > 1 and not replace_all:
+        return _error(
+            "edit",
+            f"old string occurs {count} times in {path_arg} (ambiguous); "
+            "widen the context or set replace_all=true",
+        )
+    backup = _backup(ctx, target)
+    updated = text.replace(needle, replacement) if replace_all else text.replace(needle, replacement, 1)
+    replaced = count if replace_all else 1
+    try:
+        target.write_bytes(updated.encode("utf-8"))
+    except OSError as exc:
+        return _error("edit", f"could not write {path_arg}: {exc}")
+    _track(ctx, target)
+    return ToolResult(
+        name="edit", ok=True,
+        output=f"edited {path_arg}: replaced {replaced} occurrence(s)",
+        exit_code=0, backup=backup,
+    )
+
+
+def _glob(args: dict, ctx: ToolContext) -> ToolResult:
+    pattern = args.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        return _error("glob", "glob requires a non-empty string 'pattern' argument")
+    root_arg = args.get("path", ".")
+    root, err = _resolve(ctx, root_arg, "glob")
+    if err is not None or root is None:
+        return err  # type: ignore[return-value]
+    if not root.exists() or not root.is_dir():
+        return _error("glob", f"not a directory: {root_arg}")
+    workspace = ctx.workspace.resolve()
+    results: list[str] = []
+    truncated = False
+    scanned = 0
+    for candidate in _walk_files(root):
+        scanned += 1
+        if scanned > MAX_SCAN_FILES:
+            truncated = True
+            break
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if not resolved.is_relative_to(workspace):
+            continue  # symlink escape: never list outside files
+        rel = candidate.relative_to(root).as_posix()
+        if "/" in pattern:
+            matched = fnmatch.fnmatch(rel, pattern) or PurePosixPath(rel).match(pattern)
+        else:
+            matched = fnmatch.fnmatch(candidate.name, pattern)
+        if matched:
+            results.append(rel)
+    truncated = truncated or len(results) > GLOB_MAX_RESULTS
+    results.sort()
+    return ToolResult(
+        name="glob", ok=True,
+        output="\n".join(results[:GLOB_MAX_RESULTS]),
+        exit_code=0, truncated=truncated,
+    )
+
+
+def _grep(args: dict, ctx: ToolContext) -> ToolResult:
+    pattern = args.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        return _error("grep", "grep requires a non-empty string 'pattern' argument")
+    compiled = None
+    if args.get("regex"):
+        try:
+            compiled = re.compile(pattern)
+        except re.error as exc:
+            return _error("grep", f"invalid regex: {exc}")
+    path_arg = args.get("path", ".")
+    target, err = _resolve(ctx, path_arg, "grep")
+    if err is not None or target is None:
+        return err  # type: ignore[return-value]
+    if not target.exists():
+        return _error("grep", f"file not found: {path_arg}")
+    workspace = ctx.workspace.resolve()
+    if target.is_file():
+        files = [target]
+    elif target.is_dir():
+        files = list(_walk_files(target))
+    else:
+        return _error("grep", f"not a file or directory: {path_arg}")
+
+    hits: list[str] = []
+    truncated = False
+    scanned = 0
+    stop = False
+    for candidate in files:
+        if stop:
+            break
+        scanned += 1
+        if scanned > MAX_SCAN_FILES:
+            truncated = True
+            break
+        try:
+            resolved = candidate.resolve()
+            size = candidate.stat().st_size
+        except (OSError, RuntimeError):
+            continue
+        if not resolved.is_relative_to(workspace):
+            continue  # symlink escape
+        if size > GREP_MAX_FILE_BYTES:
+            continue
+        try:
+            raw = candidate.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue  # binary file: skip
+        rel = candidate.relative_to(workspace).as_posix()
+        for lineno, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+            matched = compiled.search(line) if compiled is not None else pattern in line
+            if matched:
+                hits.append(f"{rel}:{lineno}:{line}")
+                if len(hits) > GREP_MAX_HITS:
+                    truncated = True
+                    stop = True
+                    break
+    body, elided = elide("\n".join(hits[:GREP_MAX_HITS]), GREP_MAX_OUTPUT)
+    return ToolResult(
+        name="grep", ok=True, output=body, exit_code=0, truncated=truncated or elided,
+    )
 
 
 def _bash(args: dict, ctx: ToolContext) -> ToolResult:
@@ -221,12 +585,21 @@ def _bash(args: dict, ctx: ToolContext) -> ToolResult:
     )
 
 
+_HANDLERS = {
+    "read": _read,
+    "write": _write,
+    "edit": _edit,
+    "bash": _bash,
+    "glob": _glob,
+    "grep": _grep,
+}
+
+
 def execute_tool(name: str, args: dict, ctx: ToolContext) -> ToolResult:
     """Dispatch one tool call. Never raises; failures come back as results."""
     if not isinstance(args, dict):
         return _error(str(name), "tool args must be a JSON object")
-    handlers = {"bash": _bash, "read": _read}
-    handler = handlers.get(name)
+    handler = _HANDLERS.get(name)
     if handler is None:
         available = ", ".join(sorted(TOOL_SPECS))
         return _error(str(name), f"unknown tool {name!r}; available tools: {available}")
