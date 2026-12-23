@@ -57,8 +57,10 @@ class TestOneShot(unittest.TestCase):
         self.assertIn('print("hello from lean")', (self.ws / "hello.py").read_text(encoding="utf-8"))
         self.assertEqual(
             [e["type"] for e in events],
-            ["session.meta", "user", "assistant", "tool_result", "assistant", "tool_result", "assistant"],
+            ["session.meta", "user", "probe", "assistant", "tool_result", "assistant", "tool_result", "assistant"],
         )
+        probe = events[2]
+        self.assertEqual(probe["protocol"], "text")  # fake gateway is text-only: probe falls back
         runs = [e for e in events if e["type"] == "tool_result"]
         self.assertEqual(runs[0]["exit"], 0)
         self.assertIn("hello from lean", runs[1]["output"])

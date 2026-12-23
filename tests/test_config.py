@@ -19,7 +19,7 @@ class TestLoadConfig(unittest.TestCase):
         cfg = load_config(env={}, config_home=self.home)
         self.assertEqual(cfg.base_url, "http://127.0.0.1:8791/v1")
         self.assertEqual(cfg.model, "uncensored-auto")
-        self.assertEqual(cfg.protocol, "text")
+        self.assertEqual(cfg.protocol, "auto")  # M3: probe decides, text is the fallback
         self.assertEqual(cfg.window, 32768)
         self.assertEqual(cfg.api_key, "")
 
@@ -65,6 +65,29 @@ class TestLoadConfig(unittest.TestCase):
         (self.home / "gateway.key").write_text("file-secret\n", encoding="utf-8")
         cfg = load_config(env={}, config_home=self.home)
         self.assertEqual(cfg.api_key, "file-secret")
+
+    def test_uncensored_router_key_file_used(self):
+        home = self.home / "lean"
+        home.mkdir()
+        (self.home / "uncensored-router.key").write_text("router-secret\n", encoding="utf-8")
+        cfg = load_config(env={}, config_home=home)
+        self.assertEqual(cfg.api_key, "router-secret")
+
+    def test_gateway_key_env_path_beats_lean_gateway_key(self):
+        (self.home / "gateway.key").write_text("lean-key\n", encoding="utf-8")
+        custom = self.home / "custom.key"
+        custom.write_text("custom-secret\n", encoding="utf-8")
+        cfg = load_config(env={"LEAN_GATEWAY_KEY": str(custom)}, config_home=self.home)
+        self.assertEqual(cfg.api_key, "custom-secret")
+
+    def test_env_key_beats_gateway_key_file(self):
+        custom = self.home / "custom.key"
+        custom.write_text("custom-secret\n", encoding="utf-8")
+        cfg = load_config(
+            env={"LEAN_API_KEY": "env-secret", "LEAN_GATEWAY_KEY": str(custom)},
+            config_home=self.home,
+        )
+        self.assertEqual(cfg.api_key, "env-secret")
 
     def test_env_key_beats_key_file(self):
         (self.home / "gateway.key").write_text("file-secret\n", encoding="utf-8")
