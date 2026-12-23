@@ -47,12 +47,12 @@ class TestReadTool(unittest.TestCase):
         self.assertFalse(result.ok)
 
     def test_read_escape_refused(self):
-        outside = self.ws.parent / "outside-secret.txt"
-        outside.write_text("secret", encoding="utf-8")
+        outside = self.ws.parent / "outside.txt"
+        outside.write_text("TOPSECRET_TOKEN_42", encoding="utf-8")
         self.addCleanup(outside.unlink, missing_ok=True)
-        result = execute_tool("read", {"path": "../outside-secret.txt"}, self.ctx)
+        result = execute_tool("read", {"path": "../outside.txt"}, self.ctx)
         self.assertFalse(result.ok)
-        self.assertNotIn("secret", result.output)
+        self.assertNotIn("TOPSECRET_TOKEN_42", result.output)
 
     def test_read_missing_path_arg(self):
         result = execute_tool("read", {}, self.ctx)

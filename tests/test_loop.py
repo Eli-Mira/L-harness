@@ -47,7 +47,7 @@ class TestRunLoop(unittest.TestCase):
         result = run_loop(self.messages, model, self.ctx)
         self.assertEqual(result.outcome, Outcome.STOP)
         self.assertIsNotNone(result.error)
-        self.assertIn("twice", result.error)
+        self.assertIn("2 consecutive", result.error)
 
     def test_parse_error_then_recover(self):
         model = ScriptedModel([ModelReply(MALFORMED), ModelReply(TOOL_ECHO), ModelReply("ok done")])

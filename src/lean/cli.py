@@ -1,17 +1,25 @@
 """Command-line interface for lean.
 
-M0: ``--show-prompt-stats`` prints per-section baseline-prompt token counts.
-M1 adds the headless one-shot loop (see ``lean.loop``).
+- ``--show-prompt-stats``: per-section baseline-prompt token counts (M0).
+- ``--one-shot "task"``: headless loop against the gateway; session events
+  are written as JSONL to the session file and echoed to stdout (M1).
+  Non-interactive, so shell commands run only with explicit ``--approve-all``.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
-from .config import load_config
+from .config import load_config, sessions_dir
+from .gateway import GatewayError, make_model_fn
+from .loop import Outcome, run_loop
 from .prompt import BUDGET_TOKENS, build_system_prompt, estimate_tokens, format_prompt_stats
+from .session import SessionWriter, new_session_id
+from .tools import ToolContext
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -84,6 +92,55 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    # One-shot execution lands in M1 (lean.loop); M0 keeps the flag honest.
-    print(f"lean: one-shot mode (model={config.model}) is implemented in M1", file=sys.stderr)
-    return 2
+    session_path = (
+        Path(args.session_file)
+        if args.session_file
+        else sessions_dir() / f"{new_session_id(args.one_shot)}.jsonl"
+    )
+    ctx = ToolContext(workspace=workspace, approve_all=args.approve_all, timeout=args.timeout)
+    model_fn = make_model_fn(config, timeout=args.timeout)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": args.one_shot},
+    ]
+
+    writer = SessionWriter(session_path)
+
+    def emit(event: dict) -> None:
+        writer.append(event)
+        print(json.dumps(event, ensure_ascii=False), flush=True)
+
+    try:
+        emit(
+            {
+                "type": "session.meta",
+                "id": session_path.stem,
+                "cwd": str(workspace),
+                "model": config.model,
+                "protocol": config.protocol,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        emit({"type": "user", "text": args.one_shot})
+        result = run_loop(
+            messages,
+            model_fn,
+            ctx,
+            max_turns=args.max_turns,
+            window=config.window,
+            on_event=emit,
+        )
+    except GatewayError as exc:
+        emit({"type": "error", "error": str(exc)})
+        print(f"lean: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        writer.close()
+
+    if result.outcome is Outcome.COMPACT:
+        print("lean: context limit reached; compaction arrives in M4", file=sys.stderr)
+        return 1
+    if result.error is not None:
+        print(f"lean: stopped: {result.error}", file=sys.stderr)
+        return 1
+    return 0

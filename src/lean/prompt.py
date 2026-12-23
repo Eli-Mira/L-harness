@@ -20,15 +20,7 @@ from pathlib import Path
 BUDGET_TOKENS = 2500
 MAX_PROJECT_TOKENS = 700
 
-# One terse line per tool. M1 keeps this in sync with lean.tools.TOOL_SPECS
-# (single source of truth lives in tools.py from M1 on; kept local here in M0
-# so prompt assembly has no dependency on the tool implementations).
-_TOOL_LINES = (
-    '- bash: args {"command": str, "timeout": optional seconds}. Runs one command in a fresh '
-    "shell in the workspace; output is capped and elided head+tail.\n"
-    '- read: args {"path": str, "offset": optional 1-based line, "limit": optional lines}. '
-    "Caps at ~200 lines / 12 KB per call; page with offset to see more."
-)
+from .tools import tool_prompt_lines  # noqa: E402  (single source of truth for tool lines)
 
 
 def estimate_tokens(text: str) -> int:
@@ -109,7 +101,7 @@ def build_system_prompt(
     rendered = string.Template(template_text).substitute(
         date=today or date.today().isoformat(),
         git_line=git_line(workspace),
-        tools=tools_text if tools_text is not None else _TOOL_LINES,
+        tools=tools_text if tools_text is not None else tool_prompt_lines(),
         project_instructions=(
             project_instructions
             if project_instructions is not None
