@@ -39,6 +39,12 @@ def joined(messages):
     return "\n".join(m["content"] for m in messages)
 
 
+def window_for(messages, fraction):
+    """Window placing the post-prune estimate at `fraction` of the window."""
+    pruned, _notes = prune_history(messages)
+    return int(estimate_messages_tokens(pruned) / fraction)
+
+
 class TestEstimate(unittest.TestCase):
     def test_estimator_chars_div_3_5_plus_overhead(self):
         self.assertEqual(estimate_messages_tokens([{"role": "user", "content": "x" * 35}]), 14)
@@ -79,8 +85,7 @@ class TestPrune(unittest.TestCase):
 class TestTrim(unittest.TestCase):
     def test_trim_to_80_percent_keeps_goal_and_latest(self):
         msgs = history(30, out_len=300)
-        before = estimate_messages_tokens(msgs)
-        window = int(before / 0.85)  # put us between 80% and 90%
+        window = window_for(msgs, 0.85)  # post-prune estimate sits between 80% and 90%
         result = compact_history(msgs, window=window)
         self.assertEqual(result.action, "trim")
         self.assertLessEqual(result.tokens_after, int(window * 0.8) + 20)
@@ -94,8 +99,7 @@ class TestTrim(unittest.TestCase):
 
     def test_trim_never_splits_tool_pairs(self):
         msgs = history(30, out_len=300)
-        before = estimate_messages_tokens(msgs)
-        window = int(before / 0.85)
+        window = window_for(msgs, 0.85)
         trimmed, notes = trim_history(msgs, window)
         self.assertTrue(notes)
         for i, msg in enumerate(trimmed):
@@ -115,8 +119,7 @@ class TestSummarize(unittest.TestCase):
 
     def test_summarize_over_90_percent(self):
         msgs = history(30, out_len=300)
-        before = estimate_messages_tokens(msgs)
-        window = int(before / 0.95)
+        window = window_for(msgs, 0.95)
         seen = []
 
         def summarize_fn(request):
@@ -143,8 +146,7 @@ class TestSummarize(unittest.TestCase):
 
     def test_summarize_runtime_failure_falls_back_to_trim(self):
         msgs = history(30, out_len=300)
-        before = estimate_messages_tokens(msgs)
-        window = int(before / 0.95)
+        window = window_for(msgs, 0.95)
 
         def boom(request):
             raise RuntimeError("model unavailable")
@@ -157,8 +159,7 @@ class TestSummarize(unittest.TestCase):
 
     def test_summarize_context_failure_falls_back_to_trim(self):
         msgs = history(30, out_len=300)
-        before = estimate_messages_tokens(msgs)
-        window = int(before / 0.95)
+        window = window_for(msgs, 0.95)
 
         def ctx(request):
             raise ContextLengthExceeded("maximum context length exceeded")
