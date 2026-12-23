@@ -42,16 +42,15 @@ class TestPromptBudget(unittest.TestCase):
         self.assertIn("total", out.lower())
         self.assertIn(str(BUDGET_TOKENS), out)
 
-    def test_tools_section_lists_only_bash_and_read(self):
-        stats = dict(prompt_stats(build_system_prompt(self.cwd))[0])
+    def test_tools_section_lists_six_m2_tools(self):
         tools_text = build_system_prompt(self.cwd)
         # Find the Tools section body from the rendered prompt.
         start = tools_text.index("## Tools")
         end = tools_text.index("## ", start + 5)
         section = tools_text[start:end]
-        self.assertIn("bash", section)
-        self.assertIn("read", section)
-        for absent in ("glob", "grep", "todo", "mcp"):
+        for present in ("bash", "read", "write", "edit", "glob", "grep"):
+            self.assertIn(f"- {present}:", section)
+        for absent in ("todo", "mcp"):
             self.assertNotIn(absent, section.lower())
 
     def test_project_instructions_included_and_capped(self):
