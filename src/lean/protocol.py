@@ -134,27 +134,45 @@ def _to_outcome(obj: dict, raw: str) -> ToolCall | Done:
     return ToolCall(name, args)
 
 
+def _looks_like_call(obj: dict) -> bool:
+    """A fence is a call only if it carries a non-empty tool name."""
+    name = obj.get("name") or obj.get("tool")
+    return isinstance(name, str) and bool(name.strip())
+
+
 def parse_reply(text: str, finish_reason: str | None = None) -> ToolCall | Done:
     """Parse one model reply into a ToolCall or Done. Raises ProtocolError."""
-    candidates: list[str] = []
+    candidates: list[tuple[str, str]] = []
     for match in _FENCE_RE.finditer(text):
-        if match.group(1).lower() in _CANDIDATE_TAGS:
-            candidates.append(match.group(2))
+        tag = match.group(1).lower()
+        if tag in _CANDIDATE_TAGS:
+            candidates.append((tag, match.group(2)))
 
     if _ends_inside_tool_fence(text):
         raise TruncatedToolCall(
             "reply ends inside an unclosed tool block (truncated); "
             "re-issue the call concisely in a complete fenced block"
         )
-    if not candidates:
-        return Done(text.strip())
-    if finish_reason == "length":
-        raise TruncatedToolCall(
-            "stream ended with finish_reason=length and a partial tool call; "
-            "the call was not executed — re-issue it concisely"
-        )
-    raw = candidates[-1]
-    return _to_outcome(_loads_with_repair(raw), raw)
+    # Walk newest-first. An explicitly tagged ```tool block is authoritative:
+    # malformed content there is a protocol error. Untagged/```json fences are
+    # only calls when they parse to a dict with a real name - otherwise they
+    # are prose (a code sample or a quoted example) and must not execute.
+    for tag, raw in reversed(candidates):
+        try:
+            obj = _loads_with_repair(raw)
+        except MalformedToolCall:
+            if tag == "tool":
+                raise
+            continue
+        if tag != "tool" and not _looks_like_call(obj):
+            continue
+        if finish_reason == "length":
+            raise TruncatedToolCall(
+                "stream ended with finish_reason=length and a partial tool call; "
+                "the call was not executed — re-issue it concisely"
+            )
+        return _to_outcome(obj, raw)
+    return Done(text.strip())
 
 
 class NativeAccumulator:

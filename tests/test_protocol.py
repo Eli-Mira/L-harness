@@ -101,6 +101,30 @@ class TestParseReply(unittest.TestCase):
         with self.assertRaises(MalformedToolCall):
             parse_reply(text)
 
+    def test_prose_json_fence_is_not_a_call(self):
+        for text in (
+            'Here is the package:\n```json\n{"version": "1.0", "deps": []}\n```',
+            "Example array:\n```json\n[1, 2, 3]\n```",
+            "Plain code:\n```\nprint('hi')\n```",
+        ):
+            result = parse_reply(text)
+            self.assertIsInstance(result, Done, text)
+
+    def test_untagged_fence_with_real_tool_name_still_calls(self):
+        text = '```\n{"name":"read","args":{"path":"a.py"}}\n```'
+        result = parse_reply(text)
+        self.assertIsInstance(result, ToolCall)
+        self.assertEqual(result.name, "read")
+
+    def test_last_block_wins_only_among_real_calls(self):
+        text = (
+            '```tool\n{"name":"read","args":{"path":"x.py"}}\n```\n'
+            "The shape is:\n```json\n{\"ok\": true}\n```"
+        )
+        result = parse_reply(text)
+        self.assertIsInstance(result, ToolCall)
+        self.assertEqual(result.name, "read")
+
 
 if __name__ == "__main__":
     unittest.main()
