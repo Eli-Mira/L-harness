@@ -48,7 +48,7 @@ class TestPromptBudget(unittest.TestCase):
         start = tools_text.index("## Tools")
         end = tools_text.index("## ", start + 5)
         section = tools_text[start:end]
-        for present in ("bash", "read", "write", "edit", "glob", "grep", "todo"):
+        for present in ("bash", "read", "write", "edit", "glob", "grep", "todo", "task"):
             self.assertIn(f"- {present}:", section)
         self.assertNotIn("mcp", section.lower())
 
