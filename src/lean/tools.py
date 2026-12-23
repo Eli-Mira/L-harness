@@ -92,6 +92,11 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         '- todo: args {"todos": [{"text": str, "status": '
         '"pending|in_progress|done"}]}. Replaces whole list (max 20 items, 200 chars each).',
     ),
+    "task": ToolSpec(
+        "task",
+        '- task: args {"task": str}. Delegates one bounded job to a restricted child agent '
+        "(depth 1) and returns its final answer.",
+    ),
 }
 
 
@@ -119,6 +124,7 @@ _TOOL_PARAMETERS: dict[str, tuple[list[str], dict]] = {
         {"pattern": {"type": "string"}, "path": {"type": "string"}, "regex": {"type": "boolean"}},
     ),
     "todo": (["todos"], {"todos": {"type": "array", "items": {"type": "object"}}}),
+    "task": (["task"], {"task": {"type": "string"}}),
 }
 
 

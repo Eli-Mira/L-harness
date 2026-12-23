@@ -68,7 +68,7 @@ class TestNativeGatewayChat(unittest.TestCase):
             self.assertEqual(reply.tool_calls, (ToolCall("bash", {"command": "echo hi"}),))
             sent = gw.requests[0]["body"]
             names = [t["function"]["name"] for t in sent["tools"]]
-            self.assertEqual(sorted(names), ["bash", "edit", "glob", "grep", "read", "todo", "write"])
+            self.assertEqual(sorted(names), ["bash", "edit", "glob", "grep", "read", "task", "todo", "write"])
             reply2 = fn([{"role": "user", "content": "again"}])
             self.assertEqual(reply2.text, "all done")
             self.assertEqual(reply2.tool_calls, ())

@@ -135,3 +135,23 @@ future work); the prompt template is located relative to the source tree, so
 non-editable installs should run from a checkout; the real router can be slow
 to first token, so probes use the CLI `--timeout` (default 120s) rather than
 a short fixed budget.
+
+## Router, MCP, todo and subagents (M6-M8)
+
+- **Router lifecycle** - with `[router] auto_start = true` (default), `L`
+  probes the gateway before a request and runs `uncensored-router start` if it
+  is down, waiting for health. On exit it runs `stop` **only if this process
+  started it** (`stop_on_exit`). A mid-session connection-refused error
+  restarts it once and retries once. Commands and `health_timeout` are
+  configurable.
+- **MCP** - stdio servers from `[mcp."name"] command = ... args = [...]` expose
+  their tools as `mcp__<server>__<tool>`. Every MCP call goes through the same
+  approval gate as bash (deny by default unless approved).
+- **Todo** - the `todo` tool replaces a bounded task list; `/todos` in the REPL
+  shows it.
+- **Subagents** - the `task` tool delegates one job to a restricted child loop:
+  fresh context (only the task text), depth limit 1 (no nested tasks), 8 turns
+  by default, toolset limited to read/write/edit/bash/glob/grep/todo, and the
+  parent's approval policy. `[subagents] model = "alias"` overrides the child
+  model. The child's events are recorded as one bounded `subagent` session
+  event, and `--subagent-session-dir` writes a separate JSONL per child.

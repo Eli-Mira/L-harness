@@ -1,0 +1,21 @@
+# Notices
+
+This project is original code (MIT, see LICENSE). Its design borrows
+*patterns* - not code - from the following open-source projects, which are
+credited here in the spirit of their licenses:
+
+| Project | License | Pattern used |
+| --- | --- | --- |
+| mini-swe-agent | MIT | text one-action protocol, format-error re-prompt, head+tail output elision |
+| gptme | MIT | fenced tool parsing, minimal-context mode, per-section prompt stats |
+| shell-gpt | MIT | E/D/A execute gate, flat `.rc` config |
+| simonw/llm | Apache-2.0 | SQLite-log schema shape (idea), streamed tool-call handling |
+| aider | Apache-2.0 | edit formats and unique-match discipline |
+| Gemini CLI | Apache-2.0 | compaction thresholding, `/compact` UX, `/restore` checkpoint idea |
+| Codex CLI | Apache-2.0 | rollout JSONL, approval/sandbox split, AGENTS.md walk |
+| OpenCode | MIT | compaction-as-loop-outcome (`continue/compact/stop`), doom-loop trip |
+| Crush | FSL-1.1-MIT | permission-hiding, doom-loop window, prompt-as-template (ideas only - no code copied) |
+
+No source code from these projects is included. If that ever changes, the
+copied files will carry their original license headers and this file will be
+updated with the exact file mapping.

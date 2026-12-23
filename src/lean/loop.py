@@ -16,9 +16,11 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Callable
 
 from .context import compact_event, compact_history, estimate_messages_tokens, repair_history
+from .session import SessionWriter, new_session_id
 from .protocol import (
     Done,
     MalformedToolCall,
@@ -28,11 +30,18 @@ from .protocol import (
     format_error_message,
     parse_reply,
 )
-from .tools import ToolContext, execute_tool
+from .tools import ToolContext, ToolResult, execute_tool
 
 DEFAULT_MAX_TURNS = 10
 DEFAULT_DOOM_LIMIT = 3
 COMPACT_THRESHOLD = 0.9
+DEFAULT_SUBAGENT_TURNS = 8
+MAX_SUBAGENT_DEPTH = 1
+SUBAGENT_PROMPT = (
+    "You are a subagent: a focused child worker inside a coding agent harness. "
+    "Complete the task, then reply with your final answer as plain text. "
+    "You cannot spawn more subagents."
+)
 
 
 class Outcome(Enum):
@@ -145,6 +154,24 @@ def _error_turn(
     )
 
 
+def _final_assistant_text(messages: list[dict]) -> str:
+    for message in reversed(messages):
+        if message.get("role") == "assistant":
+            return str(message.get("content", "")).strip()
+    return ""
+
+
+def _execute_call(
+    name: str,
+    args: dict,
+    ctx: ToolContext,
+    task_runner: Callable[[dict], ToolResult] | None,
+) -> ToolResult:
+    if name == "task" and task_runner is not None:
+        return task_runner(args)
+    return execute_tool(name, args, ctx)  # permission gate lives in tools
+
+
 def run_turn(
     messages: list[dict],
     model_fn: ModelFn,
@@ -154,6 +181,7 @@ def run_turn(
     recent_signatures: tuple[str, ...] = (),
     doom_limit: int = DEFAULT_DOOM_LIMIT,
     force_compact: bool = False,
+    task_runner: Callable[[dict], ToolResult] | None = None,
 ) -> TurnResult:
     # History was repaired once by run_loop before this turn (adopted there);
     # run_turn does not re-repair. This list now carries prefix events
@@ -237,7 +265,7 @@ def run_turn(
         events = repair_events + [_assistant_event(reply.text, None, reply.tool_calls)]
         added = [native_msg]
         for call in reply.tool_calls:
-            result = execute_tool(call.name, call.args, ctx)  # permission gate lives in tools
+            result = _execute_call(call.name, call.args, ctx, task_runner)
             events.append(result.to_event())
             added.append({"role": "user", "content": result.observation_text()})
         return finish(TurnResult(Outcome.CONTINUE, events, added))
@@ -266,7 +294,7 @@ def run_turn(
             error=message,
         ))
 
-    result = execute_tool(parsed.name, parsed.args, ctx)  # permission gate lives in tools
+    result = _execute_call(parsed.name, parsed.args, ctx, task_runner)
     observation = {"role": "user", "content": result.observation_text()}
     return finish(TurnResult(
         Outcome.CONTINUE,
@@ -284,10 +312,62 @@ def run_loop(
     window: int = 32768,
     doom_limit: int = DEFAULT_DOOM_LIMIT,
     compact_first: bool = False,
+    depth: int = 0,
+    subagent_model_fn: ModelFn | None = None,
+    subagent_max_turns: int = DEFAULT_SUBAGENT_TURNS,
+    subagent_session_dir: Path | None = None,
     on_event: Callable[[dict], None] | None = None,
 ) -> LoopResult:
     current = list(messages)
     all_events: list[dict] = []
+
+    def _task_runner(args: dict) -> ToolResult:
+        task = args.get("task")
+        if not isinstance(task, str) or not task.strip():
+            message = "task requires a non-empty string 'task' argument"
+            return ToolResult(name="task", ok=False, output=message, error=message)
+        if depth >= MAX_SUBAGENT_DEPTH:
+            message = (
+                f"task refused: subagent depth limit reached (depth {depth}); "
+                "a child agent cannot spawn another subagent"
+            )
+            return ToolResult(name="task", ok=False, output=message, error=message)
+        child = run_loop(
+            [
+                {"role": "user", "content": SUBAGENT_PROMPT},
+                {"role": "user", "content": task.strip()},
+            ],
+            subagent_model_fn or model_fn,
+            ctx,
+            max_turns=subagent_max_turns,
+            window=window,
+            doom_limit=doom_limit,
+            depth=depth + 1,
+        )
+        session_file: Path | None = None
+        if subagent_session_dir is not None:
+            session_file = Path(subagent_session_dir) / f"{new_session_id(task)}-sub.jsonl"
+            with SessionWriter(session_file) as writer:
+                for event in child.events:
+                    writer.append(event)
+        final_text = _final_assistant_text(child.messages)
+        ok = child.outcome is Outcome.STOP and child.error is None
+        output = final_text or "(subagent produced no final text)"
+        if child.error:
+            output = f"{output}\n[subagent stopped: {child.error}]"
+        event = {
+            "type": "subagent",
+            "task": task.strip(),
+            "outcome": child.outcome.value,
+            "turns": child.turns,
+            "events": child.events,
+        }
+        if session_file is not None:
+            event["session_file"] = str(session_file)
+        all_events.append(event)
+        if on_event is not None:
+            on_event(event)
+        return ToolResult(name="task", ok=ok, output=output, error=child.error if not ok else None)
     consecutive_errors = 0
     recent_signatures: list[str] = []
     turns = 0
@@ -307,6 +387,7 @@ def run_loop(
             recent_signatures=tuple(recent_signatures),
             doom_limit=doom_limit,
             force_compact=compact_first and first_turn,
+            task_runner=_task_runner,
         )
         first_turn = False
         current = turn.messages if turn.messages is not None else current + turn.messages_added
